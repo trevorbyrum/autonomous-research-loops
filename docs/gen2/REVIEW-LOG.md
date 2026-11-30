@@ -4455,3 +4455,79 @@ Transcribed from `gen2-sprint-records-pending-20261107.md` (entries after the #1
 - **First removal attempt:** the **exact pre-read checks** stopped it with nothing removed; both failed items were the orchestrator's wording errors (a truncated finish time, and "no mounts" not allowing a temporary filesystem identical to the creation record); all other facts held.
 - **Removed** (about 19:10Z) by the precedent path: all exact pre-read facts held; one non-forced removal by full ID, exit 0, and the post-read reports no such object. The script then **stopped on its own listing comparison** (two containers listed the same networks in a different order); an independent orchestrator diff of the saved listings showed only the removed row gone (25 to 24 containers; networks and images unchanged). The first start had held at the load gate. The window marker was cleared and the lock is free. The stray prefix on an operator's prompt was the sending orchestrator's own session title: not foreign text and not a leak.
 - **Pending with Trevor:** a new W1 release (the same frozen window, a fresh identity step first).
+
+## 2026-11-25..30: records PR #216, the S2 windows W1–W5, Gate S post-S2 and R0 (through 2026-11-30T19:58Z)
+
+*Records transcribe and decide nothing. A field the source does not give is "not recorded". At the time of this entry R0 has **not run**: no unit has been launched, and the final chain release waits on a station ownership repair and its attestation. Private evidence is summarized, not copied. One line or two per event; each line with a catch names the check that made it. Trevor's rulings of 2026-11-26 to -30 that are listed in DOSSIER.md are dated here.*
+
+### Records PR #216
+
+- **#216 merged** (2026-11-25): Astra **FIX FIRST** (the total-stop rule misstated; the superseded delivery blame kept without its correction; the first W1 freeze missing), then **PASS**; verifier **GREEN** (`gen2-accept` exit 0, 3,528 tests); Jenkins SUCCESS.
+
+### The S2 windows W1–W5 and their set applies, 2026-11-26..28
+
+- **W1 (import) PASSED** (11-26, after Trevor's new release): identity check passed, one temporary container created and removed by exact ID, nothing left over, offline verifier passed.
+- **Fresh-root provisioning gap** (11-26, a planning-only operator): the applied set had no tool to create fresh roots. Trevor ruled "Restore it in the set" (acting stop rises to the final measured size). Rounds r16 to r16c were each Astra **FIX FIRST** (root placement and receipt binding; r16c also a path-valued queue name and a replayed mapped argv); r16d: Astra **READY**; verifier **RED** only on the prep validator's old scratch layout, then **GREEN** on the validator alone.
+- **r16d applied** (11-26) on Trevor's "Yes to all 3": apply the set; accept the pathname-versus-descriptor race (it needs another writer in the private roots during the step); accept the untested native-ownership items, with W2's readback and offline verifier as the evidence. The apply was rehearsed first.
+- **W2 (tool-less), first run did not pass** (11-26): an acting failure after launch. The read-only diagnosis found a **prep-data defect** (the staged runner config was outside the runner's allowlist), and the validator did not check seeds against it. Cleanup left nothing; no re-run. A prep fix added that check with a negative case: Astra **READY**, verifier **GREEN**.
+- **W2 PASSED** on fresh roots (11-27), **W3 (rejected) PASSED** (11-27; the fixture's dummy 401, which qualifies nothing) and **W4 (deadline) PASSED** (11-27), each under Trevor's approval and its own release.
+- **W5 preparation** (11-27): a read-only plan, a test-only set round and a seed fix; Astra **READY**; verifier **GREEN** (11-28 00:50Z; 372 of 372 mutants on each of two preps). Trevor "Approved recs" (11-28): apply it, allow the planned gateway recreation, launch only while attended, and allow the freeze-time reads. **Applied** after an all-cases rehearsal.
+- **W5 holds** (11-28): an operand error on a read-only inspect (the operator inspected an inferred container name); one readiness row stricter than its requirement (Trevor ruled the row met: no admitted, queued or running work). A proposed unreviewed pre-exec guard around the launch wrapper was refused.
+- **W5 (accepted-hold) PASSED** (11-28): the only host change was the expected gateway replacement; the offline verifier passed and flags a namespace review by design. **W1–W5 are all passed.** The release had about 8 minutes left at launch because an attendance question stayed open about 2 hours.
+- **DEBT-083 standing ruling** (Trevor, 11-28 20:40Z): leftover containers are removed by the exact-ID precedent, with reads before and after under the heavy lock and Trevor's OK each time; no set change for DEBT-083. The 11-26 operations used the precedent; this ruling made it standing.
+
+### Gate S post-S2 and the R0 plan, 2026-11-28..30
+
+- **Gate S post-S2** (fresh Fable, 11-28; on Trevor's "Gate S, then R0 plan"): nothing blocks the R0 plan. Top items: decide where the rebuild sits; fold the W5 namespace review into the acceptance read; one set round before R0 for every index change, moving history out; mutants only for changed files; freeze the qualification apparatus and delete it after the last rebuild's windows. Its mutation point: the campaign found 1 survivor across 9 runs, the native windows 3 real defects.
+- **Rebuild survival read** (Astra, 11-28): option A can carry the accepted rejection receipt into R2 if the final diff keeps the witnessed behaviour; W1–W5, qualified T10 and DEBT-053 against final pins are still owed. Trevor then ruled approval batching and **option A** (DOSSIER.md).
+- **R0 plan** (Sol, 11-28): three rounds to a qualified T10; production 0 lines.
+- **R0 step 1a, W1–W5 acceptance read** (verifier, 11-30): W1, W3, W4 and W5 **ACCEPT**; W2 **ACCEPT WITH HOLDS**; W5 namespace review **ACCEPT** with one named limit (relay routes are never retained). R0 and T10 publication held until the frozen candidate render, operands and record match.
+- **Fixture-only policy deadline** (class 2, orchestrator, 24 h veto): the 11-23 deadline had expired with no dated renewal; renewed to 2026-12-07T00:00Z for R0 and qualified T10 only.
+- **Scoped mutation rule** ruled by Trevor (11-30; DOSSIER.md).
+
+### R0 set rounds, 2026-11-30
+
+*Each apply below was rehearsed on a throwaway copy before the real apply.*
+
+- **r0a** (store fallback of one line; history and provenance files archived byte-exact out of the set; stale overlays removed). The coder first stopped before edits (a test read a file due for removal). Astra **FIX FIRST** twice (the fresh-store method could retire an engine container the release did not cover; unindexed files outside the move list; then archive mode and ownership unchecked), then **READY**. Verifier **RED only on the task's own wording**, ruled GREEN by the orchestrator. **Applied** on Trevor's "Approved".
+- **r0b** (the conditional per-unit admission guard) with the release writer: Astra **FIX FIRST** (the inside reader consumed the window before checking the queued digest; the expiry check blocked seed-check and restore; protected publications lacked the check after validation).
+- **r0c** (those fixes): Astra: acting blockers **closed**; the remaining FIX FIRST was the orchestrator's runbook wording. Verifier **RED on mutation only**: 113 scored, 102 killed, 2 equivalent, 9 survived (4 more killed only by the writer's self-test). A test-coverage gap, not a code defect.
+- **r0d** (tests only, killing those 13): Astra **READY**; verifier **GREEN** (113 scored, 111 killed, 2 equivalent, no other survivor; some first failures weaker, DEBT-082). **Applied.**
+- **r0e** (the store snapshot taken inside the unit by the engine container): Astra safety and design **PASS**, tests **FIX FIRST** (the real exec operands and the read-only source open were unpinned).
+- **r0e2** (tests only): both closed (Astra, in the combined final harm read below); verifier **RED on mutation only**: 65 scored, 53 killed, 12 survived (2 equivalent; the classes are under DEBT-082), no acting-code defect. **Orchestrator decision** (fixture scope, 24 h veto): no survivor hides a harm, so they became test debt. **Applied.**
+- **Test line cap** (class 2, orchestrator, 24 h veto; measured cap adjustments from r0b onward): 4,600 at r0b (the first logged R0 adjustment), then 4,700, 4,708, 4,739 and **4,742**. The size before R0 was 4,459; r0a measured 4,458.
+
+### R0 package, bootstrap and timing design, 2026-11-30
+
+- **Trevor approved the R0 package** (about 04:58Z), including replacing the historical engine only if the bootstrap precondition matches. **Station 1 became ready**: the precondition matched, only the engine was replaced (gateway, database and network kept), and the empty-store proof passed.
+- **Release author and pre-contact read:** Astra **READY to write the unit-1 release**; the verdict was limited to writing. Launch still required a sibling unit window, a launch-time gate and a chain budget: there was **no budget for the five-unit chain inside the fixture's 1,800 s**. The orchestrator replaced hand-written releases with one release writer plus one chain release.
+- **Chain kit: BLOCKED on timing** (summed full timeouts 3,630 s against 1,800 s). **Timing design read** (Astra): **NEEDS TREVOR**; conditional per-unit admission is viable but gives up the advance full-chain fit. Trevor ruled it (DOSSIER.md).
+- **Chain package and handoff reviews** (Astra): the whole package **FIX FIRST** (an issue handoff that could never start; operator-asserted facts; an unbound seed readback); the re-check **FIX FIRST** (the fix added a launch outside admission, now deleted); the second re-check **FIX FIRST on the runbook only**; the final wording confirm **FIX FIRST on wording**, applied as listed. The first chain release was recorded as signed by the orchestrator (a recorded digest; there is no signature verifier).
+
+### Gate S on the R0 chain, 2026-11-30
+
+- **Chain hold before unit 1** (operator, about 10:50Z): the release writer's strict parse refused the float that real unit results carry, and no reviewed method produced the required store snapshots. About 10 Astra rounds and 2 verifier rounds had missed both: the dry runs used made-up unit outputs. The release was never launched. Gate S was triggered and patching held.
+- **Gate S** (fresh Fable): keep the five units and the applied set. The fixture work is about one minute; the tight early gates came from summed-timeout allowances; only issue needs the live fixture. Confirmed the **float defect** (207 of 229 retained unit results fail the writer's rule). Found a **third first-contact blocker**: a standard SQLite backup leaves sidecar files after the judge reads it, which the wrapper refuses (from a scratch test, not the station interpreter). Most wrapper checks duplicated in-unit checks.
+- **Catch record** (Gate S): two review catches were real and harm-relevant (the engine-retirement precondition; the missing time budget). The 113-mutant sweep found no code defect. Most later review findings were about machinery added for the previous finding. Both launch blockers, and two earlier operator stops, were found by an operator reading or running the real path.
+- **Carried out:** the in-unit snapshot (r0e); the **tooling cut, active footprint 1,612 → 498 lines** (station scripts 592 → 0), with the float fixed and a dry run on real retained inputs where they existed. Gate S had put all R0 tooling outside the set at about 1,900 lines, including 592 unreviewed station-script lines.
+- **Allowance amendment** ruled by Trevor (13:09Z; DOSSIER.md); the writer was updated to it.
+- **Final harm read** (Astra): r0e2 test items closed; replay after the fixture window is safe; **FIX FIRST on one harm item**: a stalled but accepted before or issue walk can later authorize the first dispatch or charge, with no phase binding at the engine. **Delayed-walk design read** (Astra): **NEEDS TREVOR**; stopping the engine is real but best-effort; the real fix is receiver-side and needs a rebuild (Astra recommended rebuild first). Trevor accepted the residual for fixture-only R0 (DOSSIER.md; DEBT-084). The orchestrator's final chain release was then recorded as signed.
+
+### R0 holds and their causes, 2026-11-30
+
+- **No written bootstrap release** (the orchestrator's task omitted it); stopped before any change.
+- **Secret custody:** agents may not copy the secret files; Trevor ran an orchestrator-written copy script that prints no content.
+- **Snapshot-script predicate** (after bootstrap): it applied a pre-start file list to the live directory; a tool fault, not a station defect.
+- **Unit-1 launch hold** (the release author): the bootstrap window lacked a required field and named the retired engine; a separate unit window was proposed.
+- **Timing budget** (the chain kit) and **float parse plus missing snapshot method** (the operator), above.
+- **Delayed walk** (Astra's final harm read), above.
+- **Final chain hold before unit 1** (operator, about 16:22Z; predicted from retained access metadata and the code path): host-side Compose cannot search two of the fresh station's private config directories to read a service env file. The bootstrap had used the namespace-entry path, so it never surfaced: another untested first-contact interface.
+
+### Station ownership repair, 2026-11-30
+
+- **Investigation** (Sol): change only group and mode on those two directories so the host operator can search them; the env files already had the right owner and mode. Trevor runs the repair script.
+- **Astra:** script v1 **FIX FIRST** (verify the entries before mutating; confirm who holds the granted group; the orchestrator confirmed this read-only). **Repair v2 cleared**; its attestation **FIX FIRST** twice (wrong window path, a link-substitution read, an unchecked scratch destination; then one pathname reread inside the set's own step context).
+- **Orchestrator decision** (24 h veto): that reread is an existing set property shared by every queued unit, not an attestation defect (DEBT-085); attestation v2 is cleared to run after the repair.
+- **Questions to Trevor:** after Trevor's two corrections on 11-30 (too many questions), the orchestrator rules file now says to ask only for new authority and not to block on questions (DOSSIER.md).
+- **Status at 19:56Z** (cutoff 19:58Z): the final chain release was signed and no unit had launched. Repair v2 was cleared, and the orchestrator had cleared attestation v2 to run after Trevor performed the repair. The orchestrator was still awaiting Trevor's repair run.
+- **Pending:** Trevor's repair run, the attestation, refreshed pins, a reissued launch slot and re-signing; then the five R0 units.
