@@ -34,6 +34,7 @@ services:
       - ${GEN2_DATA_ROOT:?data root}/storage/control/journal:/var/lib/gen2/control/jobs
       - ${GEN2_DATA_ROOT:?data root}/storage/staging:/var/lib/gen2/staging
       - ${GEN2_DATA_ROOT:?data root}/storage/outputs/slot-0:${GEN2_DATA_ROOT:?data root}/storage/outputs/slot-0:ro
+      - ${GEN2_DATA_ROOT:?data root}/storage/relay-evidence/slot-0:${GEN2_DATA_ROOT:?data root}/storage/relay-evidence/slot-0:ro
       - /run/user/1000/gen2-2e1/docker.sock:/run/user/1000/gen2-2e1/docker.sock
       - ${GEN2_CONFIG_ROOT:?configuration root}/bundle.json:/etc/gen2/bundle.json:ro
     networks: {service: {ipv4_address: 172.31.250.2}}

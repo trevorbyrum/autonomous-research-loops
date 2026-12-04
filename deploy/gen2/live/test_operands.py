@@ -116,11 +116,17 @@ class Operands(unittest.TestCase):
         self.assertEqual((refused.returncode, refused.stdout), (1, b""))
         self.assertIn(b"neither an image nor a build context", refused.stderr)
         for name in offline_env:
-            with self.subTest(missing=name):
-                refused = render(env | {key: value for key, value in offline_env.items() if key != name}, True)
-                self.assertEqual((refused.returncode, refused.stdout), (1, b""))
-                self.assertIn(name.encode(), refused.stderr)
+            other_operands = {key: value for key, value in offline_env.items() if key != name}
+            for value in (None, ""):
+                with self.subTest(operand=name, value=value):
+                    operands_env = other_operands if value is None else other_operands | {name: value}
+                    refused = render(env | operands_env, True)
+                    self.assertEqual((refused.returncode, refused.stdout), (1, b""))
+                    self.assertIn(name.encode(), refused.stderr)
 
+        relay_slot = env["GEN2_DATA_ROOT"] + "/storage/relay-evidence/slot-0"
+        offline_paths = {offline_env[f"GEN2_{role}_EVIDENCE"] for role in ("RELAY", "FIXTURE", "SOURCE")}
+        offline_paths.update({"/evidence", env["GEN2_CONFIG_ROOT"] + "/relay-fixture.conf", "/etc/gen2/nginx.conf"})
         pin = experiment_view()["authorization_pin"]
         target = "/etc/gen2/qualification-record-authorization.json"
         source = "/cfg/qualification-record-authorization.json"
@@ -143,14 +149,13 @@ class Operands(unittest.TestCase):
                 if authorization_pin:
                     expected.append((source, target, True))
                 self.assertCountEqual([(m["source"], m["target"], m["read_only"]) for m in binds], expected)
-                sources = {m["source"] for m in engine["volumes"]}
-                self.assertTrue(sources.isdisjoint(value for key, value in offline_env.items() if key.endswith("_EVIDENCE")))
-                relay_mount = "/data/storage/relay-evidence/slot-0"
-                self.assertEqual(relay_mount in sources, profile)
-                if not profile:
-                    for mount in engine["volumes"]:
-                        for field in ("source", "target"):
-                            self.assertTrue(all(word not in mount[field] for word in ("fixture", "evidence", "relay")))
+                slot_mounts = [(mount["source"], mount["target"], mount.get("read_only", False))
+                               for mount in engine["volumes"] if mount["type"] == "bind"
+                               and relay_slot in (mount["source"], mount["target"])]
+                self.assertEqual(slot_mounts, [(relay_slot, relay_slot, True)])
+                for service in ({"engine": engine} if profile else services).values():
+                    for mount in service.get("volumes", ()):
+                        self.assertTrue(offline_paths.isdisjoint((mount.get("source"), mount["target"])), mount)
                 self.assertFalse(any(m["source"] == source or m["target"] == target
                                      for name, service in services.items() if name != "engine" for m in service.get("volumes", ())))
 
