@@ -99,23 +99,42 @@ class Operands(unittest.TestCase):
         root = Path(__file__).parent
         env = dict(GEN2_CONFIG_ROOT="/cfg", GEN2_DATA_ROOT="/data", GEN2_GENERATION="0" * 32, GEN2_HOST_ID="render",
                    GEN2_QUALIFICATION_PIN="sha256:" + "a" * 64)
-        env.update({f"GEN2_{role}_ID": digit * 64 for role, digit in (("ENGINE", "b"), ("GATEWAY", "c"), ("FIXTURE", "d"))})
-        env.update({f"GEN2_{role}_EVIDENCE": "/data/" + role.lower() for role in ("RELAY", "FIXTURE", "SOURCE")})
+        env.update(GEN2_ENGINE_ID="b" * 64, GEN2_GATEWAY_ID="c" * 64)
+        offline_env = {"GEN2_FIXTURE_ID": "d" * 64}
+        offline_env.update({f"GEN2_{role}_EVIDENCE": "/data/" + role.lower() for role in ("RELAY", "FIXTURE", "SOURCE")})
+
+        def render(render_env, profile, include_offline=True):
+            args = ("--profile", "offline") if profile else ()
+            files = ("compose.yaml",) + (("compose.offline.yaml",) if profile and include_offline else ()) + ("compose.live.yaml",)
+            with patch.dict(os.environ, render_env, clear=True):
+                argv = build.compose_command("--env-file", os.devnull, *args,
+                                             *(arg for name in files for arg in ("-f", str(root / name))),
+                                             "config", "--no-env-resolution", "--format", "json")
+            return subprocess.run(argv, env=render_env, capture_output=True, timeout=10)
+
+        refused = render(env | offline_env, True, include_offline=False)
+        self.assertEqual((refused.returncode, refused.stdout), (1, b""))
+        self.assertIn(b"neither an image nor a build context", refused.stderr)
+        for name in offline_env:
+            with self.subTest(missing=name):
+                refused = render(env | {key: value for key, value in offline_env.items() if key != name}, True)
+                self.assertEqual((refused.returncode, refused.stdout), (1, b""))
+                self.assertIn(name.encode(), refused.stderr)
+
         pin = experiment_view()["authorization_pin"]
         target = "/etc/gen2/qualification-record-authorization.json"
         source = "/cfg/qualification-record-authorization.json"
-        for profile, authorization_pin in ((["--profile", "offline"], pin), (["--profile", "offline"], ""), ([], pin)):
-            with self.subTest(profile=profile, authorization_pin=authorization_pin):
+        for profile, authorization_pin in ((True, pin), (True, ""), (False, pin), (False, "")):
+            with self.subTest(offline=profile, authorization_pin=authorization_pin):
                 render_env = env | ({"GEN2_EXPERIMENT_AUTHORIZATION_PIN": authorization_pin} if authorization_pin else {})
-                with patch.dict(os.environ, render_env, clear=True):
-                    argv = build.compose_command("--env-file", os.devnull, *profile, "-f", str(root / "compose.yaml"),
-                                                 "-f", str(root / "compose.live.yaml"), "config", "--no-env-resolution", "--format", "json")
-                services = json.loads(subprocess.check_output(argv, env=render_env, timeout=10))["services"]
+                result = render(render_env | (offline_env if profile else {}), profile)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                services = json.loads(result.stdout)["services"]
                 self.assertEqual(set(services), {"engine", "gateway", "gateway-db"} | ({"relay", "fixture", "source-fixture"} if profile else set()))
                 if profile:
                     fixture = services["fixture"]
-                    self.assertEqual(fixture["image"], "sha256:" + env["GEN2_FIXTURE_ID"])
-                    self.assertEqual([m["source"] for m in fixture["volumes"]], [env["GEN2_FIXTURE_EVIDENCE"]])
+                    self.assertEqual(fixture["image"], "sha256:" + offline_env["GEN2_FIXTURE_ID"])
+                    self.assertEqual([m["source"] for m in fixture["volumes"]], [offline_env["GEN2_FIXTURE_EVIDENCE"]])
                 engine = services["engine"]
                 self.assertEqual(engine["environment"]["GEN2_EXPERIMENT_AUTHORIZATION_PIN"], authorization_pin)
                 self.assertEqual(engine["environment"]["GEN2_EXPERIMENT_AUTHORIZATION"], target if authorization_pin else "")
@@ -124,7 +143,14 @@ class Operands(unittest.TestCase):
                 if authorization_pin:
                     expected.append((source, target, True))
                 self.assertCountEqual([(m["source"], m["target"], m["read_only"]) for m in binds], expected)
-                self.assertFalse(any(m["source"] == env["GEN2_FIXTURE_EVIDENCE"] for m in engine["volumes"]))
+                sources = {m["source"] for m in engine["volumes"]}
+                self.assertTrue(sources.isdisjoint(value for key, value in offline_env.items() if key.endswith("_EVIDENCE")))
+                relay_mount = "/data/storage/relay-evidence/slot-0"
+                self.assertEqual(relay_mount in sources, profile)
+                if not profile:
+                    for mount in engine["volumes"]:
+                        for field in ("source", "target"):
+                            self.assertTrue(all(word not in mount[field] for word in ("fixture", "evidence", "relay")))
                 self.assertFalse(any(m["source"] == source or m["target"] == target
                                      for name, service in services.items() if name != "engine" for m in service.get("volumes", ())))
 
