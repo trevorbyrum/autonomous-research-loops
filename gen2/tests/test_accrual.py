@@ -3,7 +3,6 @@ import unittest
 from dataclasses import replace
 
 from gen2 import accounting as a
-from gen2.accounting import views as v
 from gen2.tests import children
 from gen2.tests.router_fixtures import TOPIC, OTHER
 from gen2.tests.router_fixtures import ContractWorld, compatible, reframed
@@ -79,26 +78,14 @@ class AccrualTest(unittest.TestCase):
         stale = replace(inv, amendment_impacts=(impact(classification="reframed"),))
         self.assertEqual((operands(stale)[0].standing, operands(stale)[0].lifecycle), ("current", (a.LifecycleOperand(SOURCE, "stale"),)))
 
-    def test_control_branch_reversal(self):
-        park = replace(BRANCH, disposition_id="b2", disposition="park", supersedes_id="b1", created_at=LATER)
-        drop = replace(BRANCH, disposition_id="b3", disposition="drop", supersedes_id="b2", created_at="2026-10-09T00:00:02Z")
-        promote = replace(BRANCH, disposition_id="b4", supersedes_id="b3", created_at="2026-10-09T00:00:03Z")
-        inv = replace(inventory(), registry_dispositions=(promote, BRANCH, drop, park))
-        for date, expected, prefix in ((DATE, ("promote",), (BRANCH,)), (LATER, ("park",), (BRANCH, park)),
-                                      (drop.created_at, ("drop",), (BRANCH, park, drop)), (promote.created_at, ("promote",), (BRANCH, park, drop, promote))):
-            view = v.depth_view(inv, date).registries[0]
-            self.assertEqual((view.dispositions, view.history), (expected, prefix))
-
     def test_disagreement_and_unrelated(self):
         competing = replace(BRANCH, disposition_id="b2", disposition="park")
         other = replace(BRANCH, disposition_id="b3", registry_id="B-2")
         contradiction = replace(BRANCH, disposition_id="c1", registry_kind="contradiction", disposition="unresolved")
         inv = replace(inventory(), registry_dispositions=(BRANCH, competing, other, contradiction))
-        self.assertEqual(v.depth_view(inv, DATE).registries[0].dispositions, ("promote", "park"))
         disagreement = replace(SEMANTIC, assessment_id="s2", novelty="not_novel")
         sem = operands(replace(inv, semantic_assessments=(SEMANTIC, disagreement)))
         self.assertEqual([r.labels[0] for r in sem], ["novel", "not_novel"])
-        self.assertEqual(inv.registry_dispositions[-1], contradiction)
 
     def test_control_reopened(self):
         inv = inventory(screening_history=(EXCLUSION,), amendment_impacts=(impact(classification="reframed", reopened=("e1",)),))

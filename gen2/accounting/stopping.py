@@ -42,6 +42,13 @@ class WindowPin:
     contract_revision: int
 
 
+@dataclass(frozen=True)
+class BranchLink:
+    """An explicit recorded branch/window association supplied with the snapshot."""
+    registry_id: str
+    invocation_id: str
+
+
 def window_revisions(pins: tuple[WindowPin, ...]) -> dict[str, int]:
     revisions: dict[str, int] = {}
     for p in pins:

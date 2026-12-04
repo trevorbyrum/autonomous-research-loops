@@ -697,7 +697,8 @@ history. The caller supplies `as_of`; it clips record dates, while G-1 reflects
 the supplied snapshot's current standing, as accepted accrual already does.
 Recorded amendment impacts and reopened exclusions remain inspectable.
 
-Both functions live in `gen2/accounting/views.py` and consume the existing
+The view code in `gen2/accounting/views.py` is retained at `4a052892` and
+returns with its consumer, the task 2g export assembler. Both functions consume the existing
 `Router.evidence_inventory` snapshot plus typed supplied operands. No Router
 API/wiring, clock, writes, provider calls, sufficiency predicate or export
 authority is added. Hand-written positive/negative oracles, isolated Hypothesis
