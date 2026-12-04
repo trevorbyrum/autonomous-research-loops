@@ -381,6 +381,7 @@ Before this entry, the operator had accepted no mitigation. The record: the two 
   - bundle assembly that consumes those records through the authorized export path.
 
   Counts, rule status and registry prose must never stand in for these judgments.
+  The reconciliation code and tests are retained at 4a052892. The code returns with its consumer, the task 2g export assembler.
 - source: private/reviews/gen2-2c-4a1-astra-review-20261009.md (N1); docs/gen2/ACCOUNTING.md §2c-4
 - removal: 2d admits real obligation-assessment records against the approved scheme, refuses off-scheme labels, keeps unknown confidence explicit with its reason, and assembles them through the authorized export path.
 
@@ -464,6 +465,7 @@ Before this entry, the operator had accepted no mitigation. The record: the two 
   - the DEBT-035 export leg (a satisfied bound with indeterminate windows, a conservative unknown and a stale result all survive the bundle).
 
   Mutable research state is never re-queried after approval to build a different bundle.
+  The reconciliation and coverage/depth view code and tests are retained at 4a052892. The code returns with its consumer, the task 2g export assembler.
 - source: operator ruling 2026-10-24 (Gate S #1 Phase 2 reorder; plan D7, D8); plan-audit F7; DOSSIER slice map 8; D2 (2026-10-23); DEBT-033, DEBT-035
 - removal: 2g lands the assembler with the three DEBT-035 cases and the DEBT-033 consumption demonstrated against a persisted dossier, and its review confirms. Then DEBT-033 and DEBT-035 can close.
 

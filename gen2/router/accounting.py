@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Callable, Mapping, Protocol
 
 from gen2 import accounting as a
-from gen2.accounting import views as v, dossier
+from gen2.accounting import dossier, stopping
 from gen2.router import boundary, material, search_capture
 from gen2.core import canonical, pagination
 from gen2.router.boundary import Refusal
@@ -178,8 +178,8 @@ def records(snapshot: TopicCapture, name: str):
 @dataclass(frozen=True)
 class CoverageSnapshot:
     inventory: a.Inventory
-    window_pins: tuple[v.WindowPin, ...]
-    branch_links: tuple[v.BranchLink, ...]
+    window_pins: tuple[stopping.WindowPin, ...]
+    branch_links: tuple[stopping.BranchLink, ...]
 
 
 @dataclass(frozen=True)
@@ -204,10 +204,10 @@ def convert_coverage_snapshot(rows: TopicCapture, topic_id: str, history: a.Hist
         if not receipts or (receipts[0]["topic_id"], receipts[0]["invocation_id"]) != (topic_id, record["invocation_id"]):
             continue
         links.add((branch.registry_id, record["window_invocation_id"]))
-    return CoverageSnapshot(inventory, pins, tuple(v.BranchLink(*link) for link in sorted(links)))
+    return CoverageSnapshot(inventory, pins, tuple(stopping.BranchLink(*link) for link in sorted(links)))
 
 
-def convert_window_pins(rows: TopicCapture, topic_id: str) -> tuple[v.WindowPin, ...]:
+def convert_window_pins(rows: TopicCapture, topic_id: str) -> tuple[stopping.WindowPin, ...]:
     pins = []
     for window in (r for r in records(rows, "invocations") if r["kind"] == "research_pass" and r["admission_context"] == "contract/1"):
         contracts = [r for r in records(rows, "contract_revisions") if r["revision"] == window["contract_revision"]]
@@ -215,7 +215,7 @@ def convert_window_pins(rows: TopicCapture, topic_id: str) -> tuple[v.WindowPin,
             continue
         # The exact revision's document retains protocol/framing; never use
         # the current contract or a consumer-supplied revision for this pin.
-        pins.append(v.WindowPin(window["invocation_id"], contracts[0]["revision"]))
+        pins.append(stopping.WindowPin(window["invocation_id"], contracts[0]["revision"]))
     return tuple(pins)
 
 

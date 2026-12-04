@@ -1,10 +1,10 @@
-"""2d-2: literal coverage oracles and isolated provenance guards; fixtures only."""
+"""2d-2: snapshot coverage oracles and isolated provenance guards; fixtures only."""
 import json
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from gen2.accounting import views as v
+from gen2.accounting.stopping import BranchLink, WindowPin
 from gen2.core.canonical import logical_hash
 from gen2.router.boundary import Refusal
 from gen2.router.schemas import SchemaSet
@@ -81,12 +81,8 @@ class AdmissionTest(World):
             "observation": observation, "retrieval_events": []})["status"], "recorded")
         self.assertEqual(self.finish(self.grant, "op_finalwindow")["status"], "committed")
         snap = self.snapshot()
-        view = v.coverage_view(snap.inventory, snap.window_pins, snap.branch_links)
-        self.assertEqual(snap.window_pins, (v.WindowPin("inv_window0001", 2),))
-        self.assertEqual(snap.branch_links, (v.BranchLink("B-1", "inv_window0001"),))
-        self.assertEqual([(b.registry_id, b.unknown_reason, len(b.windows)) for b in view.branches], [("B-1", None, 1)])
-        self.assertEqual([(w.contract_revision, w.standing, w.capture.state) for w in view.windows],
-                         [(None, "unknown", "indeterminate"), (2, "current", "eligible")])
+        self.assertEqual(snap.window_pins, (WindowPin("inv_window0001", 2),))
+        self.assertEqual(snap.branch_links, (BranchLink("B-1", "inv_window0001"),))
 
     def test_branch(self):
         self.x("DROP TRIGGER branch_windows_branch")  # test Router admission independently
@@ -121,7 +117,7 @@ class AdmissionTest(World):
         new = contract(3, 2)
         self.assertEqual(self.router.propose_amendment({"document": new})["status"], "recorded")
         self.assertEqual(self.approve(new)["status"], "applied")
-        self.assertEqual(self.snapshot().window_pins, (v.WindowPin("inv_window0001", 2),))
+        self.assertEqual(self.snapshot().window_pins, (WindowPin("inv_window0001", 2),))
         self.assertEqual(self.value("SELECT protocol_revision FROM contract_revisions WHERE topic_id = ? AND revision = 2", TOPIC), 1)
 
     def test_unknown_and_snapshot(self):
@@ -134,8 +130,7 @@ class AdmissionTest(World):
         with patch.object(capture, "read", inside):
             snap = self.snapshot()
         self.assertFalse(self.db.in_transaction)
-        branch = v.coverage_view(snap.inventory, snap.window_pins, snap.branch_links).branches[0]
-        self.assertEqual((branch.links, branch.windows, branch.unknown_reason), ((), (), "branch search links not recorded"))
+        self.assertEqual(snap.branch_links, ())
         other = self.snapshot(OTHER)
         self.assertEqual((other.branch_links, other.window_pins, other.inventory.passes), ((), (), ()))
         self.assertEqual(self.state(exclude=()), before)
@@ -177,7 +172,7 @@ class AdmissionTest(World):
 
     def test_pin_kind(self):
         self.started("inv_delegatewin", "delegate", parent=self.grant)
-        self.assertEqual(self.snapshot().window_pins, (v.WindowPin("inv_window0001", 2),))
+        self.assertEqual(self.snapshot().window_pins, (WindowPin("inv_window0001", 2),))
 
     def schema(self):
         return SchemaSet(extra={"branch-window.schema.json": json.loads(SCHEMA_PATH.read_text())})
