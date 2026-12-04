@@ -28,14 +28,19 @@ statement began, which here is the wait for the lock.
 """
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 
 from gen2.core import canonical
 from gen2.router import service
 from gen2.tests import router_fixtures as rf
-from gen2.tests import router_crash_child  # not its World by name: the loader would collect it
+from gen2.tests import router_crash_child, test_dispatch
 
 E = "2026-09-27T11:00:00Z"
 E_MINUS = "2026-09-27T10:59:59.999999999Z"
@@ -191,6 +196,66 @@ class LockWaitTest(rf.LockWaitCase):
         self.world.assert_audited_state(before, 1)
         self.assertEqual(self.world.value("SELECT count(*) FROM audit_events"), audits + 1)
         self.assertEqual(self.waiting("commit_outcome", env, cross=False)["status"], "committed")
+
+    def dispatch_request(self):
+        authority = self.world.authority = test_dispatch.Authority()
+        authority.admissions = {}
+        request = test_dispatch.DispatchTests.prepare(self.world, "inv_dispatch01", rf.TOPIC)
+        return request | {"valid_until": E}, authority
+
+    def test_issue_permission_expires_while_waiting_for_the_writer_lock(self):
+        request, authority = self.dispatch_request()
+        before = self.world.state(exclude=())
+        out = self.waiting("authorize_dispatch", request, dispatch_authority=authority)
+        self.assertEqual((out["status"], out["reason"]), ("refused", "live_not_authorized"))
+        self.assertEqual(self.world.state(exclude=()), before)
+        control = self.waiting("authorize_dispatch", request, cross=False, dispatch_authority=authority)
+        self.assertEqual(control["status"], "authorized", control)
+        self.assertEqual(self.world.rows("SELECT at FROM audit_events WHERE kind = 'dispatch_authorized'"), [(E_MINUS,)])
+
+    def test_zero_after_expiry_still_hides_a_pre_expiry_decision_until_writer_quiescence(self):
+        request, authority = self.dispatch_request()
+        decided, resume = Event(), Event()
+        now = [E_MINUS]
+        path = self.world.directory / "store.sqlite3"
+        accepted = []
+
+        def send():
+            router = service.Router.open(path, self.world.spool, clock=lambda: now[0], dispatch_authority=authority)
+            try:
+                audit = router._audit
+
+                def pause(kind, *args, **kwargs):
+                    ref = audit(kind, *args, **kwargs)
+                    if kind == "dispatch_authorized":
+                        decided.set()
+                        if not resume.wait(10):
+                            raise RuntimeError("writer was not released")
+                    return ref
+
+                with patch.object(router, "_audit", side_effect=pause):
+                    accepted.append(router.authorize_dispatch(request))
+                raise ConnectionError("reply lost after commit")
+            finally:
+                router.close()
+
+        def snapshot():
+            with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as observer:
+                return observer.execute("SELECT audit_event_id, at FROM audit_events WHERE kind = 'dispatch_authorized'").fetchall()
+
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(send)
+            try:
+                self.assertTrue(decided.wait(10))
+                now[0] = E_PLUS
+                self.assertEqual(snapshot(), [])
+                self.assertFalse(pending.done())  # the zero is an observation while the original writer is still active
+            finally:
+                resume.set()
+            with self.assertRaisesRegex(ConnectionError, "reply lost"):
+                pending.result(timeout=10)
+        self.assertEqual(accepted[0]["status"], "authorized")
+        self.assertEqual(snapshot(), [(accepted[0]["admission_ref"], E_MINUS)])
 
 
 if __name__ == "__main__":

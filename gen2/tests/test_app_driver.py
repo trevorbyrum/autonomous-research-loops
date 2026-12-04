@@ -58,21 +58,24 @@ class Router:
 class Supervisor:
     def __init__(self, world):
         self.world, self.submitted, self.recovered, self.script, self.lives = world, [], 0, {}, []
+        self.permissions, self.submit_result = [], "running"
 
     jobs_root = property(lambda self: self.world.root / "jobs")
 
     def job(self, invocation_id):
         return supervisor_jobs.Job(self.jobs_root, "job-" + invocation_id)   # the real durable job files
 
-    def submit(self, order, live=False):
+    def submit(self, order, live=False, valid_until=None):
         self.lives.append(live)
+        self.permissions.append(valid_until)
         if self.world.fail_submit:
             raise OSError("disk full")
         self.job(order.invocation_id).prepare(sf.bare_order(order.invocation_id, order.topic_id, kind=order.kind, env=dict(order.env)))
         self.submitted.append(order)
-        return "running"
+        return self.submit_result
 
-    def advance(self, invocation_id, live_start=False):
+    def advance(self, invocation_id, valid_until=None):
+        self.permissions.append(valid_until)
         result = self.script.get(invocation_id, "running")
         if result == "committed":
             self.job(invocation_id).write("journal.json", sf.committed_journal(invocation_id))
@@ -157,6 +160,18 @@ class DriverTest(unittest.TestCase):
         d = self.world.driver(again)
         self.assertEqual(d.tick(), workflow.Advance(scope(1)))
         self.assertEqual((len(first.supervisor.submitted), len(again.supervisor.submitted)), (1, 0))
+
+    def test_live_expiry_stops_both_issue_and_advance_and_each_carries_its_exact_permission(self):
+        station = self.world.station()
+        first, second = "2026-11-08T09:00:10.123456789Z", "2026-11-08T09:00:11.987654321Z"
+        d = self.world.driver(station, live=True, valid_until=first)
+        station.supervisor.submit_result = "live_not_authorized"
+        self.assertEqual(getattr(d.tick(), "code", None), "live_not_authorized")
+        (order,) = station.supervisor.submitted
+        station.supervisor.script[order.invocation_id] = "live_not_authorized"
+        d = self.world.driver(station, live=True, valid_until=second)
+        self.assertEqual(getattr(d.tick(), "code", None), "live_not_authorized")
+        self.assertEqual((station.supervisor.permissions, station.supervisor.submitted), ([first, second], [order]))
 
     def test_a_crash_before_the_order_is_durable_leaves_no_job_and_the_same_order_is_built_again(self):
         self.world.fail_submit = True
@@ -471,7 +486,9 @@ class DriverTest(unittest.TestCase):
         topic = {**self.world.topic, "status": "queued", "active_contract_revision": 1}
         for live in (False, True):
             station = self.world.station()
-            d = self.world.driver(station, live=live, live_env=paths)
+            expiry = "2026-11-08T09:00:30.123456789Z" if live else None
+            module = "gen2.app.discovery" if live else "gen2.discovery.child"
+            d = self.world.driver(station, live=live, valid_until=expiry, live_env=paths, discovery_module=module)
             d.issue(contract("research_pass", "research"), topic)
             d.issue(Step("discovery", "search", 1, "c1"), topic, proposer=contract("research_pass", "research"))
             research, discovery = station.supervisor.submitted
@@ -479,6 +496,8 @@ class DriverTest(unittest.TestCase):
                 self.assertEqual("GEN2_MANIFEST" in research.env, live)
                 self.assertNotIn("GEN2_MANIFEST", discovery.env)                       # discovery is never a live order
                 self.assertEqual(station.supervisor.lives, [live, False])
+                self.assertEqual(station.supervisor.permissions, [expiry, None])
+                self.assertEqual(discovery.command[2], module)
             self.tearDown()
             self.setUp()
 

@@ -4,13 +4,15 @@ import json
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from threading import Barrier
 from types import SimpleNamespace
 from unittest import mock
 
+from gen2.app import walk, workflow
 from gen2.app.compose import Composition
 from gen2.core import canonical
-from gen2.core.instants import utc_instant_ns
+from gen2.core.instants import utc_instant_ns, walk_expiry
 from gen2.supervisor import authority, docker_cli
 from gen2.supervisor.isolation import LiveProfileRefused
 from gen2.tests import children, live_refusing_child as child, router_fixtures as rf, supervisor_fixtures as sf
@@ -19,12 +21,13 @@ from gen2.tests.test_rejection import ROW, jl
 
 START, END = "2026-09-27T10:00:00Z", "2026-09-27T10:02:00Z"
 MAIN = sf.MAIN
+WALK_EXPIRY = live.WALK_EXPIRY
 PENDING = {"name": "DEBT-004", "passed": False}
 SCOPE = {"invocation_id": MAIN, "topic_id": rf.TOPIC, "config_bundle_hash": rf.CONFIG, "not_before": START}
 UNAVAILABLE = "profile_qualification_unavailable"
 
 
-class Experiment(sf.SupervisedTestCase):
+class Experiment(sf.SupervisedTestCase, rf.LockWaitCase):
     def make_router(self, **overrides):
         self.composition = Composition().bind(SimpleNamespace(spool=self.spool))
         clock = mock.patch.object(authority, "time_ns", side_effect=lambda: utc_instant_ns(self.clock()))
@@ -123,7 +126,7 @@ class Experiment(sf.SupervisedTestCase):
         supervisor = self.make_supervisor(dispatch=self.dispatch, fault=stop)
         supervisor.prepare(self.order("research_pass", []), live=True)
         with self.assertRaises(KeyboardInterrupt):
-            supervisor.advance(MAIN, live_start=True)
+            supervisor.advance(MAIN, valid_until=WALK_EXPIRY)
         return supervisor.job(MAIN)
 
     def test_every_scope_operand_is_checked_at_plan_admission_and_start(self):
@@ -147,6 +150,76 @@ class Experiment(sf.SupervisedTestCase):
                 self.assertIsNone(self.dispatch.admission(MAIN, self.dispatch.run_id, 1))
                 job.write("docker-plan.json", plan)
 
+    def test_before_release_delivered_inside_window_reaches_router_with_original_expiry(self):
+        supervisor = self.make_supervisor(dispatch=self.dispatch)
+        order = self.order("research_pass", [])
+        before = "2026-09-27T09:59:59Z"
+        with mock.patch.object(walk.instants, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat(before)
+            wire = json.dumps({"topic_id": rf.TOPIC, "live": True, "valid_until": walk_expiry(SCOPE["not_before"])}).encode()
+        self.assertEqual(json.loads(wire)["valid_until"], START)
+        walker = walk.Walker(lambda topic, live, valid_until: SimpleNamespace(
+            tick=lambda: workflow.Stop("dispatch", supervisor.submit(order, live=live, valid_until=valid_until))))
+        self.clock.set(before)
+        with mock.patch.object(walk.instants, "utc_now", return_value=before):
+            self.assertEqual(walker.walk(json.loads(wire)), {"status": "stopped", "code": "live_refused"})
+        self.clock.set("2026-09-27T10:00:01Z")
+        send, exchanges = self.router.authorize_dispatch, []
+
+        def authorize(request):
+            reply = send(request)
+            exchanges.append((request["valid_until"], reply.get("reason")))
+            return reply
+
+        with (mock.patch.object(walk.instants, "utc_now", side_effect=self.clock),
+              mock.patch.object(self.router, "authorize_dispatch", side_effect=authorize),
+              mock.patch("gen2.supervisor.jobs.subprocess.Popen") as launch):
+            self.assertEqual(walker.walk(json.loads(wire)), {"status": "ok", "action": "stop", "code": "live_not_authorized"})
+            launch.assert_not_called()
+        self.assertEqual(exchanges, [(START, "live_not_authorized")])
+        self.assertEqual((self.audit("dispatch_authorized"), self.audit("dispatch_result")), ([], []))
+        self.assertEqual(supervisor.job(MAIN).lookup()["verdict"], "not_started")
+
+    def test_experiment_authorize_uses_transaction_time_for_window_as_well_as_permission(self):
+        supervisor = self.make_supervisor(dispatch=self.dispatch)
+        supervisor.prepare(self.order("research_pass", []), live=True)
+        send = self.router.authorize_dispatch
+        replies = []
+
+        def authorize(request):
+            with mock.patch.object(self.router, "_clock", return_value="2026-09-27T09:59:59.999999999Z"):
+                replies.append(send(request))
+            return replies[-1]
+
+        with (mock.patch.object(self.router, "authorize_dispatch", side_effect=authorize),
+              mock.patch("gen2.supervisor.jobs.subprocess.Popen") as launch):
+            self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "cancelled")
+            launch.assert_not_called()
+        self.assertEqual([reply["reason"] for reply in replies], ["spend_unbounded"])
+        self.assertEqual((self.audit("dispatch_authorized"), self.audit("dispatch_result")), ([], []))
+
+    def test_experiment_issue_admitted_before_expiry_refuses_at_expiry_under_writer_lock(self):
+        supervisor = self.make_supervisor(dispatch=self.dispatch)
+        supervisor.prepare(self.order("research_pass", []), live=True)
+        self.assertEqual(supervisor.advance(MAIN), "live_not_authorized")
+        job = supervisor.job(MAIN)
+        grant = job.read("journal.json")["grant"]
+        request = {"invocation_id": MAIN, "capability_id": grant["capability_id"], "run_id": self.dispatch.run_id,
+                   "attempt": 1, "valid_until": WALK_EXPIRY}
+        self.world = SimpleNamespace(directory=self.root, db=self.db, spool=self.spool)
+        instants = ("2026-09-27T10:00:19.999999999Z", WALK_EXPIRY)
+        with (mock.patch.object(self.dispatch, "admission", wraps=self.dispatch.admission) as admission,
+              mock.patch("gen2.supervisor.jobs.subprocess.Popen") as launch):
+            reply = self.waiting("authorize_dispatch", request, dispatch_authority=self.dispatch, instants=instants)
+            admission.assert_called_once_with(MAIN, self.dispatch.run_id, 1)
+            self.assertEqual((reply["status"], reply.get("reason")), ("refused", "live_not_authorized"))
+            self.assertEqual((self.audit("dispatch_authorized"), self.audit("dispatch_result")), ([], []))
+            reply = self.waiting("authorize_dispatch", request, dispatch_authority=self.dispatch, instants=instants, cross=False)
+            self.assertEqual(reply["status"], "authorized")
+            launch.assert_not_called()
+        self.assertEqual(job.lookup()["verdict"], "not_started")
+        self.assertEqual(self.rows("SELECT at FROM audit_events WHERE kind = 'dispatch_authorized'"), [(instants[0],)])
+
     def test_the_window_closing_in_the_authorizing_advance_spawns_nothing(self):
         """Astra scope 2/3: the first launch, not a recovery, takes the Router's start check after the intent is durable."""
         def close(point):
@@ -154,7 +227,7 @@ class Experiment(sf.SupervisedTestCase):
                 self.clock.set(END)   # returns normally: the same advance goes on to the spawn
         supervisor = self.make_supervisor(dispatch=self.dispatch, fault=close)
         supervisor.prepare(self.order("research_pass", []), live=True)
-        self.assertEqual(supervisor.advance(MAIN, live_start=True), "cancelled")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "cancelled")
         self.assertEqual(len(self.audit("dispatch_authorized")), 1)
         self.assertIsNone(supervisor.job(MAIN).read("spawn.json"))
 
@@ -162,10 +235,11 @@ class Experiment(sf.SupervisedTestCase):
         """Astra scope 3: a durable authorization cannot start under its successor engine."""
         job = self.interrupt_after_authorize()
         restarted = self.load()
-        router = super().make_router(dispatch_authority=restarted)
+        router = self.router.open(self.root / "store.sqlite3", self.spool, clock=self.clock, dispatch_authority=restarted)
+        self.addCleanup(router.close)
         supervisor = self.make_supervisor(dispatch=restarted, control=router)
         self.assertNotEqual(self.dispatch.epoch, restarted.epoch)
-        self.assertEqual(supervisor.advance(MAIN, live_start=True), "cancelled")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "cancelled")
         self.assertIsNone(job.read("spawn.json"))
         self.assertEqual(len(self.audit("dispatch_authorized")), 1)
 
@@ -175,7 +249,7 @@ class Experiment(sf.SupervisedTestCase):
         restarted = self.load(record={"deployment_id": "another-deployment"})   # same manifest, credential, state and order pins: only the record differs
         self.assertNotEqual(restarted._pin, self.dispatch._pin)
         supervisor = self.make_supervisor(dispatch=restarted, control=super().make_router(dispatch_authority=restarted))
-        self.assertEqual(supervisor.advance(MAIN, live_start=True), "cancelled")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "cancelled")
         self.assertEqual(self.audit("dispatch_authorized"), [])
         self.assertIsNone(supervisor.job(MAIN).read("spawn.json"))
 
@@ -216,13 +290,13 @@ class Experiment(sf.SupervisedTestCase):
                 with self.assertRaisesRegex(LiveProfileRefused, UNAVAILABLE):
                     second.result()
         supervisor.prepare(invocation, live=True)
-        self.assertEqual(supervisor.advance(MAIN, live_start=True), "running")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "running")
         job = supervisor.job(MAIN)
         supervisor._children[job.handle].wait(timeout=10)
         if race:
             grant = job.read("journal.json")["grant"]
             replay = self.router.authorize_dispatch({"invocation_id": MAIN, "capability_id": grant["capability_id"],
-                                                     "run_id": self.dispatch.run_id, "attempt": 1})
+                                                     "run_id": self.dispatch.run_id, "attempt": 1, "valid_until": WALK_EXPIRY})
             self.assertEqual(replay["status"], "replayed")
             self.assertEqual(replay["admission_ref"], job.read("journal.json")["dispatch"]["admission_ref"])
         self.clock.set("2026-09-27T10:02:01Z" if late else "2026-09-27T10:00:30Z")
@@ -239,7 +313,7 @@ class Experiment(sf.SupervisedTestCase):
         supervisor = self.make_supervisor(dispatch=self.dispatch)
         supervisor.prepare(dataclasses.replace(self.order("research_pass", []), command=(sys.executable, str(children.path("gen2/tests/live_refusing_child.py")))), live=True)
         (self.root / "manifest.json").write_bytes(canonical.canonical_bytes(self.manifest | {"credential_version": "v2"}))   # same state and route, other pins
-        self.assertEqual(supervisor.advance(MAIN, live_start=True), "running")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "running")
         job = supervisor.job(MAIN)
         self.wait_for_file("exit.json")
         self.assertEqual(job.read("exit.json"), {"code": 2, "signal": None})   # an ordinary refusal under child.main, not the credential-rejection exit 1
@@ -259,7 +333,7 @@ class Experiment(sf.SupervisedTestCase):
         self.assertFalse((job.scratch / "outcome.json").exists())
         self.assertTrue(result["trial_stopped"])
         self.clock.set(START)
-        self.assertEqual(supervisor.advance(MAIN, live_start=True), "failed")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "failed")
         with self.assertRaisesRegex(LiveProfileRefused, UNAVAILABLE):
             supervisor.prepare(self.order("research_pass", [], inv="inv_other0001"), live=True)
         self.assertEqual(job.read("spawn.json"), {"attempts": 1, "failed": 0})
@@ -279,6 +353,14 @@ class Experiment(sf.SupervisedTestCase):
         observed = result["evidence"]["rejection"]["observed_at"]
         self.assertEqual(self.rows("SELECT state, since FROM capability_facts WHERE fact_id = ?", fact), [("failing", observed)])
         self.assertEqual(self.rows("SELECT hold_class, owner, cleared_at FROM holds WHERE hold_id = ?", hold), [("capability", "operator", None)])
+        journal = job.read("journal.json")
+        grant, dispatch = journal["grant"], journal["dispatch"]
+        self.assertEqual(self.router.record_dispatch_result({
+            "capability_id": grant["capability_id"], "invocation_id": MAIN,
+            "run_id": dispatch["run_id"], "attempt": dispatch["attempt"], "admission_ref": dispatch["admission_ref"],
+            "evidence_ref": journal["collected"]["record"]["content_hash"],
+        })["status"], "replayed")
+        self.assertEqual((len(self.audit("dispatch_authorized")), self.audit("dispatch_result")), (1, [result]))
 
 
 if __name__ == "__main__":

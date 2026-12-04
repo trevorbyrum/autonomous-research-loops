@@ -1410,14 +1410,17 @@ E_MINUS = "2026-09-27T10:59:59.999999999Z"
 
 
 class LockWaitCase(unittest.TestCase):
-    def waiting(self, operation: str, request: dict, *, cross: bool = True) -> dict:
+    def waiting(self, operation: str, request: dict, *, cross: bool = True, dispatch_authority=None,
+                instants: tuple[str, str] = (E_MINUS, E)) -> dict:
         """`operation` on a second router while this test's connection holds
         the write lock; the clock crosses E while the router waits for it."""
-        clock = {"now": E_MINUS}
+        before, at = instants
+        clock = {"now": before}
         issued = threading.Event()
 
         def admitted():  # admission finishes before the operation's lock wait
-            router = service.Router.open(self.world.directory / "store.sqlite3", self.world.spool, clock=lambda: clock["now"])
+            router = service.Router.open(self.world.directory / "store.sqlite3", self.world.spool, clock=lambda: clock["now"],
+                                         dispatch_authority=dispatch_authority)
             router._store._conn.set_trace_callback(lambda sql: issued.set() if sql == "BEGIN IMMEDIATE" else None)
             return router
 
@@ -1430,7 +1433,7 @@ class LockWaitCase(unittest.TestCase):
                     pending.result(timeout=0)  # an error before the lock is the failure to report
                     self.fail("the router never asked for the write lock")
                 if cross:
-                    clock["now"] = E
+                    clock["now"] = at
                 self.world.db.execute("ROLLBACK")
                 return pending.result(timeout=10)
             finally:

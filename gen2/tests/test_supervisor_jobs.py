@@ -104,6 +104,15 @@ class IdentityTest(JobTestCase):
 
 
 class LookupTest(JobTestCase):
+    def test_failure_in_the_spawning_hook_does_not_prove_no_start(self):
+        self.prepare([])
+        with mock.patch.object(jobs.subprocess, "Popen") as launch:
+            with self.assertRaisesRegex(OSError, "hook I/O failed"):
+                self.job.spawn(["unused"], before_start=mock.Mock(side_effect=OSError("hook I/O failed")))
+            launch.assert_not_called()
+        self.assertEqual(self.job.read("spawn.json"), {"attempts": 1, "failed": 0})
+        self.assertEqual(self.job.lookup()["verdict"], "unstarted")
+
     def test_each_verdict_from_the_facts_it_names(self) -> None:
         self.prepare([{"op": "wait_for", "name": "gate", "seconds": 60}])
         self.assertEqual(self.job.lookup()["verdict"], "not_started")

@@ -19,7 +19,7 @@ years included; any year 0001-9999) and the time must be a real time of day
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 # ASCII digits only ([0-9], not \d, which matches every Unicode decimal digit
 # and so would admit what the schema's ASCII pattern refuses — Astra
@@ -54,6 +54,19 @@ def utc_instant_ns(value: object) -> int:
     fraction = value[20:-1] if value[19] == "." else ""
     days = (date(year, month, day) - date(1970, 1, 1)).days
     return (days * 86400 + hour * 3600 + minute * 60 + second) * 10**9 + int(fraction.ljust(9, "0"))
+
+
+def walk_permission(expiry: int, now: int) -> str | None:
+    """Return the refusal for a parsed walk expiry at a receiver instant."""
+    if expiry > now + 120 * 10**9:
+        return "request_invalid"
+    return "live_not_authorized" if now >= expiry else None
+
+
+def walk_expiry(*bounds: str) -> str:
+    """Fix a new caller's UTC expiry, preserving any earlier bound verbatim."""
+    ceiling = (datetime.now(timezone.utc) + timedelta(seconds=60)).strftime(_NOW_FORMATS["microseconds"])
+    return min((ceiling, *bounds), key=utc_instant_ns)
 
 
 _NOW_FORMATS = {"microseconds": "%Y-%m-%dT%H:%M:%S.%fZ", "seconds": "%Y-%m-%dT%H:%M:%SZ"}

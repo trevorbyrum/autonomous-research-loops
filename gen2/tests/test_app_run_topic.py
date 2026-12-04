@@ -4,8 +4,11 @@ produces. Limits: the engine's side is test_app_walk's, over real HTTP.
 import http.client
 import json
 import unittest
+from datetime import datetime
+from unittest.mock import patch
 
 from gen2.app import run_topic
+from gen2.core import instants
 
 TOPIC = "fleet-a:t1"
 WAIT = {"status": "ok", "action": "wait", "command": "apply_operator_decision kind=scope_approval"}
@@ -37,6 +40,26 @@ class ClientTest(unittest.TestCase):
         self.assertEqual((code, said), (0, ["waiting for: the next move is the operator's; run: apply_operator_decision kind=scope_approval"]))
         self.assertEqual([(m, p, json.loads(b), t) for m, p, b, t in engine.calls], [("POST", "/v1/commands/walk", {"topic_id": TOPIC}, "tok")] * 3)
 
+    def test_live_releases_a_new_expiry_per_tick_and_stops_after_lost_reply(self):
+        engine = Engine({"status": "ok", "action": "issue"}, http.client.RemoteDisconnected(), WAIT)
+        said = []
+        with patch.object(instants, "datetime", wraps=datetime) as clock:
+            clock.now.side_effect = [datetime.fromisoformat(t) for t in ("2026-12-04T10:59:59.125Z", "2026-12-04T11:00:00.125Z",
+                                                                        "2026-12-04T11:00:01.125Z")]
+            code = run_topic.main([TOPIC, "--live"], environ={"GEN2_OPERATOR_TOKEN": "tok"}, call=engine,
+                                  say=said.append, sleep=lambda _: None)
+        self.assertEqual((code, said), (2, [run_topic.NO_ANSWER]))
+        self.assertEqual(engine.calls, [
+            ("POST", "/v1/commands/walk", b'{"topic_id": "fleet-a:t1", "live": true, "valid_until": "2026-12-04T11:00:59.125000Z"}', "tok"),
+            ("POST", "/v1/commands/walk", b'{"topic_id": "fleet-a:t1", "live": true, "valid_until": "2026-12-04T11:01:00.125000Z"}', "tok"),
+        ])
+
+    def test_release_bound_preserves_its_original_nanoseconds(self):
+        with patch.object(instants, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-12-04T10:00:00Z")
+            self.assertEqual(instants.walk_expiry("2026-12-04T10:00:50.000000123Z", "2026-12-04T10:00:45.987654321Z"),
+                             "2026-12-04T10:00:45.987654321Z")
+
     def test_the_completion_wait_prints_the_reviewed_status_block_and_an_unreviewed_one_is_refused(self):
         completion = {"status": "ok", "action": "wait", "command": "apply_operator_decision kind=completion_approval"}
         code, said, engine = self.run_client(completion, {"status": "ok", "topics": [{"review": SHOWN}]})
@@ -60,6 +83,10 @@ class ClientTest(unittest.TestCase):
             with self.subTest(type(failure).__name__):
                 code, said, engine = self.run_client(failure)
                 self.assertEqual((code, said, len(engine.calls)), (2, [run_topic.NO_ANSWER], 1))
+
+    def test_an_unexpected_status_cannot_release_another_live_tick(self):
+        code, _, engine = self.run_client({"status": "unexpected", "action": "advance"}, WAIT, argv=(TOPIC, "--live"))
+        self.assertEqual((code, len(engine.calls)), (2, 1))
 
     def test_a_refusal_a_bad_http_status_a_bad_reply_and_a_bad_call_are_exit_two_and_fixed(self):
         for items, argv in (([{"status": "refused", "reason": "SENTINEL\nx"}], (TOPIC,)), ([(403, {"status": "refused"})], (TOPIC,)),
