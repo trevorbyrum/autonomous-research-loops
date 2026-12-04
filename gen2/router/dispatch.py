@@ -6,6 +6,7 @@ Safety retention never resumes work. No productive reader is wired.
 from typing import Callable, Mapping, Protocol, TYPE_CHECKING
 
 from gen2.core import canonical
+from gen2.core.instants import walk_permission
 from gen2.core.control import DispatchAuthority
 from gen2.router import boundary
 from gen2.router.boundary import Refusal, instant
@@ -22,7 +23,7 @@ FIELDS = {"capability_id": TEXT, "invocation_id": TEXT, "run_id": TEXT,
           "attempt": {"$ref": "live-vocabulary.schema.json#/$defs/positive_count"}}
 DISPATCH_COMMANDS = {name: {"type": "object", "additionalProperties": False,
     "required": list(fields), "properties": fields} for name, fields in (
-        ("dispatch_authorize", FIELDS),
+        ("dispatch_authorize", {**FIELDS, "valid_until": {"$ref": "common.schema.json#/$defs/timestamp"}}),
         ("dispatch_result", {**FIELDS, "admission_ref": TEXT, "evidence_ref": HASH}))}
 DISPATCH_COMMANDS["remediation_payload"] = {"type": "object", "additionalProperties": False,
     "required": ["evidence_ref"], "properties": {"evidence_ref": HASH}}
@@ -194,6 +195,7 @@ class Dispatch:
     def authorize(self, request: Mapping) -> dict:
         try:
             req, inv, doc = self._read(request)
+            expiry = instant(req["valid_until"])
             boundary.require_schema(self._core._schemas, doc.get("policy"), "live-vocabulary.schema.json#/$defs/policy_accounting", "spend_unbounded")
             boundary.require_schema(self._core._schemas, doc.get("upper_minor_units"), "live-vocabulary.schema.json#/$defs/count", "spend_unbounded")
             origin, policy = doc["origin"], doc["policy"]
@@ -201,6 +203,9 @@ class Dispatch:
             require(all(isinstance(origin.get(k), str) and origin[k] for k in RUNTIME_PINS), "dispatch_origin_invalid")
             refs = self._artifacts(inv, doc, origin["manifest_ref"])
             def write(now):
+                now_ns = instant(now)
+                if reason := walk_permission(expiry, now_ns):
+                    raise Refusal(reason, "walk permission is expired or exceeds the receiver cap")
                 current = self._core._capability(req["capability_id"], req["invocation_id"])
                 lease = self._core._lease_of(current)
                 expected = {**{k: current[k] for k in PINS}, "lease_id": lease["lease_id"], "generation": lease["generation"]}
@@ -212,7 +217,7 @@ class Dispatch:
                     require(prior["detail"] == detail, "dispatch_authorization_conflict")
                     return self._authorization(prior, "replayed")
                 require(origin["epoch"] == self._core._dispatch_authority.epoch, "dispatch_origin_invalid")
-                require(self._core._dispatch_authority.is_current(origin), "spend_unbounded")
+                require(self._core._dispatch_authority.is_current(origin, now_ns=now_ns), "spend_unbounded")
                 refusal = self._core._launch_refusal(current, now)
                 if refusal is not None:
                     raise refusal

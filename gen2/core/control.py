@@ -94,7 +94,7 @@ class DispatchAuthority(Protocol):
         policy_accounting fragment, origin pins Router and protected job state.
         No qualified enforcement means None, including fixture-only real bounds."""
 
-    def is_current(self, origin: Mapping) -> bool:
+    def is_current(self, origin: Mapping, *, now_ns: int | None = None) -> bool:
         """Local current qualification/enforcement view; no I/O or callbacks.
         Checked under the writer lock at authorization and final start."""
 

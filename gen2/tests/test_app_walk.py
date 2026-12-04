@@ -6,6 +6,7 @@ import json
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from gen2.app import compose, walk, workflow
 from gen2.app.engine import Engine
@@ -32,7 +33,7 @@ class Stub:
 
 class WalkerTest(unittest.TestCase):
     def walker(self, result, delay=0.0):
-        return walk.Walker(lambda topic, live=False: Stub(result, delay))
+        return walk.Walker(lambda topic, live=False, valid_until=None: Stub(result, delay))
 
     def test_a_closed_body_is_required_and_anything_else_is_refused_without_reflecting_it(self):
         for body in ({}, {"topic_id": TOPIC, "live": 1}, {"topic_id": TOPIC, "live": "yes"}, {"topic_id": TOPIC, "live": None}, {"topic_id": TOPIC, "extra": True}, {"topic_id": 7}, {"topic_id": "no colon"}, {"topic_id": TOPIC + "\n"}, {"topic": TOPIC}, ["x"], None):
@@ -41,10 +42,18 @@ class WalkerTest(unittest.TestCase):
 
     def test_live_is_the_exact_boolean_off_by_default_and_reaches_the_driver_only_when_true_on_that_call(self):
         seen = []
-        walker = walk.Walker(lambda topic, live=False: seen.append(live) or Stub(workflow.Done()))
-        for body in ({"topic_id": TOPIC}, {"topic_id": TOPIC, "live": False}, {"topic_id": TOPIC, "live": True}, {"topic_id": TOPIC}):
-            self.assertEqual(walker.walk(body)["status"], "ok")
-        self.assertEqual(seen, [False, False, True, False])    # nothing is remembered between calls
+        walker = walk.Walker(lambda topic, live=False, valid_until=None: seen.append((live, valid_until)) or Stub(workflow.Done()))
+        cap, elapsed = "2026-12-04T10:02:00Z", "2026-12-04T09:59:59.999999999Z"
+        with patch.object(walk.instants, "utc_now", return_value="2026-12-04T10:00:00Z"):
+            for fields in ({}, {"live": False}, {"live": True, "valid_until": cap}, {"live": True, "valid_until": elapsed}, {}):
+                self.assertEqual(walker.walk({"topic_id": TOPIC, **fields})["status"], "ok")
+            for expiry in (None, True, 123, "2026-02-29T10:00:00Z", "2026-12-04T10:02:00.000000001Z"):
+                reply = walker.walk({"topic_id": TOPIC, "live": True, "valid_until": expiry})
+                self.assertEqual(reply, {"status": "refused", "reason": "request_invalid"})
+            for fields in ({"live": True}, {"valid_until": cap}, {"live": False, "valid_until": cap},
+                           {"live": 1, "valid_until": cap}, {"live": 0}):
+                self.assertEqual(walker.walk({"topic_id": TOPIC, **fields}), {"status": "refused", "reason": "request_invalid"})
+        self.assertEqual(seen, [(False, None), (False, None), (True, cap), (True, elapsed), (False, None)])
 
     def test_each_action_has_one_fixed_reply(self):
         step = workflow.Step("research_pass", "scope", 1, "p2")
@@ -74,7 +83,7 @@ class HostedWalk(of.OperatorTestCase):
         self.assertEqual(self.command("walk", {"topic_id": TOPIC}), (200, {"status": "refused", "reason": "walk_unavailable", "detail": "operation refused"}))
 
     def test_only_an_authenticated_operator_may_walk_and_the_body_names_no_authority(self):
-        self.engine_with(lambda topic, live=False: Stub(workflow.Done()))
+        self.engine_with(lambda topic, live=False, valid_until=None: Stub(workflow.Done()))
         self.assertEqual(self.command("walk", {"topic_id": TOPIC}), (200, {"status": "ok", "action": "done"}))
         self.assertEqual(self.command("walk", {"topic_id": TOPIC}, token=of.EXPORTER_TOKEN)[0], 403)
         self.assertEqual(self.command("walk", {"topic_id": TOPIC}, token=None)[0], 401)
@@ -82,13 +91,19 @@ class HostedWalk(of.OperatorTestCase):
         self.assertEqual((code, reply["reason"]), (400, "authority_in_request"))
 
     def test_the_mcp_transport_applies_the_same_rule(self):
-        self.engine_with(lambda topic, live=False: Stub(workflow.Done()))
-        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "walk", "arguments": {"topic_id": TOPIC}}}
-        code, reply, _ = self.http("POST", "/mcp", message)
+        seen = []
+        self.engine_with(lambda topic, live=False, valid_until=None: seen.append((live, valid_until)) or Stub(workflow.Done()))
+        body = {"topic_id": TOPIC, "live": True, "valid_until": "2026-12-04T10:00:01.987654321Z"}
+        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "walk", "arguments": body}}
+        with patch.object(walk.instants, "utc_now", return_value="2026-12-04T10:00:00Z"):
+            self.assertEqual(self.command("walk", body), (200, {"status": "ok", "action": "done"}))
+            self.assertEqual(self.command("walk", {"topic_id": TOPIC, "live": True})[1]["reason"], "request_invalid")
+            code, reply, _ = self.http("POST", "/mcp", message)
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(reply["result"]["content"][0]["text"]), {"status": "ok", "action": "done"})
         code, reply, _ = self.http("POST", "/mcp", message, token=of.EXPORTER_TOKEN)
         self.assertNotIn("done", json.dumps(reply))          # the exporter role cannot walk by either transport
+        self.assertEqual(seen, [(True, body["valid_until"])] * 2)
 
     def test_the_real_driver_walks_one_tick_on_the_owner_thread_and_stops_at_the_operators_move(self):
         composition = compose.Composition()
@@ -105,25 +120,31 @@ class HostedWalk(of.OperatorTestCase):
     def test_a_slow_tick_holds_the_owner_thread_so_health_and_the_next_walk_queue_behind_it_and_are_never_run_together(self):
         """The measured bound: a tick of T seconds delays a health read by up to T and serializes walks. Nothing is shortened to hide it."""
         order, tick = [], 0.6
+        expiry = "2026-12-04T10:00:00.500000001Z"
+        now = ["2026-12-04T10:00:00Z"]
+        seen = []
 
         class Slow(Stub):
             def tick(inner):
                 order.append(("start", time.monotonic()))
                 time.sleep(tick)
+                now[0] = "2026-12-04T10:00:01Z"
                 order.append(("end", time.monotonic()))
                 return workflow.Done()
-        self.engine_with(lambda topic, live=False: Slow(None))
+        self.engine_with(lambda topic, live=False, valid_until=None: seen.append(valid_until) or Slow(None))
         replies, health = [], []
         first = threading.Thread(target=lambda: replies.append(self.command("walk", {"topic_id": TOPIC})))
-        second = threading.Thread(target=lambda: replies.append(self.command("walk", {"topic_id": TOPIC})))
-        first.start()
-        time.sleep(0.1)
-        second.start()
-        began = time.monotonic()
-        code, _, _ = self.http("GET", "/v1/health", token=None)
-        health.append(time.monotonic() - began)
-        first.join()
-        second.join()
+        second = threading.Thread(target=lambda: replies.append(self.command("walk", {"topic_id": TOPIC, "live": True, "valid_until": expiry})))
+        with patch.object(walk.instants, "utc_now", side_effect=lambda: now[0]):
+            first.start()
+            time.sleep(0.1)
+            second.start()
+            began = time.monotonic()
+            code, _, _ = self.http("GET", "/v1/health", token=None)
+            health.append(time.monotonic() - began)
+            first.join()
+            second.join()
+        self.assertEqual(seen, [None, expiry])
         self.assertEqual((code, [r[1]["action"] for r in replies]), (200, ["done", "done"]))
         self.assertGreater(health[0], tick * 0.5)                         # health waited behind the running tick (the owner thread is one)
         self.assertLess(health[0], 2 * tick + 2.0)                        # and not behind unbounded work

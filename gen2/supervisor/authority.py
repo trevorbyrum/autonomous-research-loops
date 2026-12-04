@@ -144,9 +144,9 @@ class QualifiedAuthority:
         """The supervisor's per-invocation check before requesting admission."""
         return self._doc is not None and (self._scope is None or invocation_id == self._scope["invocation_id"])
 
-    def _in_scope(self, subject: Mapping) -> bool:
+    def _in_scope(self, subject: Mapping, now_ns: int | None = None) -> bool:
         return (self._scope is None or (all(subject.get(key) == self._scope[key] for key in ORDER_PINS)
-                                       and self._window[0] <= time_ns() < self._window[1]))
+                                       and self._window[0] <= (time_ns() if now_ns is None else now_ns) < self._window[1]))
 
     def retire(self) -> None:
         """Invalidate the loaded record (a later start then reads `is_current` false); a new record needs a new process."""
@@ -201,14 +201,14 @@ class QualifiedAuthority:
         return {"origin": origin, "policy": {**self._doc["policy"], "topic_id": order["topic_id"], "max_concurrent_attempts": 1},
                 "upper_minor_units": self._doc["upper_minor_units"], "artifacts": refs}
 
-    def is_current(self, origin: Mapping) -> bool:
+    def is_current(self, origin: Mapping, *, now_ns: int | None = None) -> bool:
         """Local, no I/O: the loaded record still stands and the origin names its manifest, credential, route and this epoch. An experiment origin also
         names this very record (a persisted plan that names another is refused). Qualified origins are unchanged, so a legacy qualified plan, which
         has no experiment state and may carry no such pin, still stands; no experiment plan predates this check."""
         doc = self._doc
         return (doc is not None and origin.get("epoch") == self.epoch and origin.get("manifest_ref") == self._manifest_ref
                 and origin.get("credential_ref") == doc["credential_ref"] and origin.get("route") == doc["route"]
-                and origin.get("qualification_state", "qualified") == doc["state"] and self._in_scope(origin)
+                and origin.get("qualification_state", "qualified") == doc["state"] and self._in_scope(origin, now_ns)
                 and (self._scope is None or origin.get("qualification_ref") == self._pin))
 
     def result(self, admission_ref: str, evidence_ref: str) -> Mapping | None:

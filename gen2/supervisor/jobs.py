@@ -336,6 +336,14 @@ def census(root: Path) -> dict:
             "pre_prepare": sum(e.kind == PRE_PREPARE for e in found), "corrupt": corrupt, "blocking": bool(corrupt)}
 
 
+class StartVeto(Exception):
+    """The final guard refused before calling Popen."""
+
+
+class StartRefused(OSError):
+    """Opening the launcher log or Popen failed before a child started."""
+
+
 class Job:
     def __init__(self, root: Path, handle: str) -> None:
         self.handle = handle
@@ -387,7 +395,7 @@ class Job:
         self.write(CONTAINED, {"reason": reason, "step": step})
         return reason
 
-    def spawn(self, launcher: list[str], before_start=lambda: None) -> subprocess.Popen:
+    def spawn(self, launcher: list[str], before_start=lambda: None, *, guard=None) -> subprocess.Popen:
         """Start the launcher in a new session (its execution group). spawn.json
         is written first, so a lookup after a crash knows a start was tried."""
         record = self.read("spawn.json") or {"attempts": 0, "failed": 0}
@@ -395,10 +403,19 @@ class Job:
         self.write("spawn.json", record)
         before_start()
         try:
-            with open(self.dir / "launcher.log", "ab") as log:
-                return subprocess.Popen([*launcher, str(self.dir)], cwd=self.dir, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                        start_new_session=True, close_fds=True)
-        except OSError:
+            try:
+                log = open(self.dir / "launcher.log", "ab")
+            except OSError as failure:
+                raise StartRefused(str(failure)) from failure
+            with log as output:
+                if guard is not None and (reason := guard()):
+                    raise StartVeto(reason)
+                try:
+                    return subprocess.Popen([*launcher, str(self.dir)], cwd=self.dir, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                                            start_new_session=True, close_fds=True)
+                except OSError as failure:
+                    raise StartRefused(str(failure)) from failure
+        except (StartVeto, StartRefused):
             self.write("spawn.json", {**record, "failed": record["failed"] + 1})  # this start is known not to have happened
             raise
 

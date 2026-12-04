@@ -19,7 +19,7 @@ class Authority:
         return self.admissions.get(invocation_id)
     def result(self, admission_ref, evidence_ref):
         return self.evidence
-    def is_current(self, origin):
+    def is_current(self, origin, *, now_ns=None):
         return self.current
 
 
@@ -50,7 +50,7 @@ class DispatchTests(rf.RouterTestCase):
                 "max_attempts": 3, "max_concurrent_attempts": 1, "ceiling_minor_units": ceiling, "currency": "USD",
                 "ceiling_scope": ["model", "delegates", "retries", "verification", "gateway", "maintenance"], "policy_version": "v1"},
             "upper_minor_units": upper, "artifacts": [manifest]}
-        return {**{k: grant[k] for k in ("capability_id", "invocation_id")}, "run_id": "trial-1", "attempt": 1}
+        return {**{k: grant[k] for k in ("capability_id", "invocation_id")}, "run_id": "trial-1", "attempt": 1, "valid_until": "2026-10-31T12:00:30Z"}
 
     def authorize(self, req=None):
         out = self.router.authorize_dispatch(req or self.req)
@@ -62,7 +62,7 @@ class DispatchTests(rf.RouterTestCase):
         self.authority.evidence = {"origin": copy.deepcopy(self.authority.admissions[self.req["invocation_id"]]["origin"]),
             "admission_ref": ref, "evidence_ref": artifact["content_hash"], "artifacts": [artifact],
             "confirmed_end": ended, "actual_minor_units": actual}
-        return {**self.req, "admission_ref": ref, "evidence_ref": artifact["content_hash"]}
+        return {**{k: v for k, v in self.req.items() if k != "valid_until"}, "admission_ref": ref, "evidence_ref": artifact["content_hash"]}
 
     def launch(self, req):
         return self.router.invocation_status({k: req[k] for k in ("capability_id", "invocation_id")})["launch_admission"]
@@ -85,6 +85,20 @@ class DispatchTests(rf.RouterTestCase):
         self.authority.admissions[other["invocation_id"]]["upper_minor_units"] = 8
         self.authorize(other)
         self.assertEqual(self.launch(other), None)
+
+    def test_authorize_wire_cap_and_expiry_apply_even_to_a_durable_intent_replay(self):
+        self.router = self.make_router(dispatch_authority=self.authority, clock=lambda: "2026-10-31T12:00:00Z")
+        base = {k: v for k, v in self.req.items() if k != "valid_until"}
+        self.refused("authorize_dispatch", base, "request_invalid")
+        for value in (None, True, 123, "2026-02-29T12:00:00Z", "2026-10-31T12:02:00.000000001Z"):
+            self.refused("authorize_dispatch", base | {"valid_until": value}, "request_invalid")
+        self.refused("authorize_dispatch", base | {"valid_until": "2026-10-31T12:00:00Z"}, "live_not_authorized")
+        ref = self.authorize(base | {"valid_until": "2026-10-31T12:02:00Z"})
+        self.refused("authorize_dispatch", base | {"valid_until": "2026-10-31T12:00:00Z"}, "live_not_authorized")
+        before = self.state(exclude=())
+        reply = self.router.authorize_dispatch(base | {"valid_until": "2026-10-31T12:00:00.000000001Z"})
+        self.assertEqual((reply["status"], reply.get("admission_ref")), ("replayed", ref))
+        self.assertEqual(self.state(exclude=()), before)
 
     def test_authorization_refusals_and_final_start_rechecks(self):
         """One bad operand per row leaves every table equal; final check runs under BEGIN IMMEDIATE."""

@@ -25,7 +25,7 @@ from gen2.app.driver import Driver
 from gen2.app.engine import Engine
 from gen2.app.station import open_station
 from gen2.core import canonical
-from gen2.core.instants import utc_now
+from gen2.core.instants import utc_now, walk_expiry
 from gen2.exec.common import Refused
 from gen2.router.boundary import work_id
 from gen2.router.schemas import SchemaSet
@@ -125,7 +125,7 @@ class Operator:
                ("open_review", "open_review"), ("completion_approval", "approve_completion"))
 
     def tick(self):
-        return self.command("walk", {"topic_id": TOPIC, "live": self.live})
+        return self.command("walk", {"topic_id": TOPIC, **({"live": True, "valid_until": walk_expiry()} if self.live else {})})
 
     def walk(self, until: str = "done", max_ticks: int = 2000) -> str:
         """Repeated single ticks; only the fixture answers waits. Dedicated-stack use stops for explicit operator supervision."""
@@ -193,13 +193,13 @@ class Offline(Operator):
             self.sentinel = station.spool.stage(TOPIC, canonical.canonical_bytes([work_id("doi", "10.1/offline-a")]), "application/json")
             return station
 
-        def make_driver(topic_id, live=False):
+        def make_driver(topic_id, live=False, valid_until=None):
             station = self.composition.station
             bundle_hash = station.router.status({})["config_bundles"]["active"]["bundle_hash"]
             kits = self.composition.kits(topic_id, lanes=["semanticscholar", "crossref"], validate=validate,
                                          gateway={"commercial": False, "accept_per_item": True, "policy_version": "gw/1"})
             return Driver(station, topic_id=topic_id, bundle_hash=bundle_hash, kits=kits, prompt_dir=PROMPTS,
-                             child_module=child_module, live=live, live_env=live_env, discovery_module="gen2.tests.offline_discovery",
+                             child_module=child_module, live=live, valid_until=valid_until, live_env=live_env, discovery_module="gen2.tests.offline_discovery",
                              discovery_env={"GEN2_GATEWAY_URL": GATEWAY_URL, "GEN2_SECRET_GATEWAY_TOKEN_FILE": str(token), "GEN2_OFFLINE_COUNTER": counter},
                              say=lambda line: None)
         self.logs = []

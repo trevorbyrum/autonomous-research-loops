@@ -14,20 +14,23 @@ import tempfile
 import time
 import unittest
 import unittest.mock
+from contextlib import contextmanager
 from itertools import product
 from pathlib import Path
 
 from gen2.core import canonical
+from gen2.core.control import ControlUnavailable
 from gen2.core.evidence_media import evidence_name
 from gen2.core.instants import utc_instant_ns
 from gen2.supervisor import authority as auth, docker_cli, jobs
 from gen2.supervisor.isolation import LiveProfileRefused
-from gen2.tests import children, live_refusing_child as child, router_fixtures as rf
+from gen2.tests import children, live_refusing_child as child, router_fixtures as rf, test_supervisor_serialization as serial
 from gen2.tests.test_rejection import FAILED, ROW, jl
-from gen2.tests.supervisor_fixtures import AFTER_DEADLINE, MAIN, SupervisedTestCase, Unconfirmed, succeed
+from gen2.tests.supervisor_fixtures import AFTER_DEADLINE, MAIN, PARENT, SupervisedTestCase, Unconfirmed, succeed
 
 REAL_CONTAIN = docker_cli.contain_job   # before any test patches it
 MANIFEST = canonical.canonical_bytes(child.manifest_for())   # the bytes the live child reads: the plan's manifest_ref must name them
+WALK_EXPIRY = "2026-09-27T10:00:20Z"
 SCOPE = ["model", "delegates", "retries", "verification", "gateway", "maintenance"]
 
 EGRESS = {"network_id": "c" * 64, "name": "example-egress", "subnet": "192.0.2.0/29", "gateway": "192.0.2.1"}
@@ -143,7 +146,7 @@ class PlanAndGate(LiveWorld):
                 job = self.prepare(supervisor, inv=f"inv_plan{len(raw)}{ord(raw[0])}")
                 (job.dir / "docker-plan.json").write_text(raw)
                 try:
-                    outcome = supervisor.advance(job.handle.removeprefix("job-"), live_start=True)
+                    outcome = supervisor.advance(job.handle.removeprefix("job-"), valid_until=WALK_EXPIRY)
                 except (LiveProfileRefused, ValueError):   # the corrupt file raises, as a malformed one always did
                     outcome = "refused"
                 self.assertNotEqual(outcome, "running")
@@ -200,7 +203,7 @@ class PlanAndGate(LiveWorld):
         self.assertEqual(supervisor.advance(MAIN), "live_not_authorized")                 # a later call without live starts nothing
         self.assertFalse((job.dir / "spawn.json").exists())
         self.assertEqual(self.audit("dispatch_authorized"), [])
-        self.assertEqual(supervisor.advance(MAIN, live_start=False), "live_not_authorized")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=False), "live_not_authorized")
 
 
 class LiveStart(LiveWorld):
@@ -208,7 +211,7 @@ class LiveStart(LiveWorld):
         supervisor = self.live_supervisor()
         job = self.prepare(supervisor)
         self.finish_backend(job)                                                          # the confirmed end DockerCLI.run would have left
-        self.assertEqual(supervisor.advance(MAIN, live_start=True), "running")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "running")
         (intent,) = self.audit("dispatch_authorized")
         self.assertEqual((intent["run_id"], intent["attempt"], intent["upper_minor_units"], intent["origin"]["route"]), ("trial-1", 1, 400, "fixture"))
         self.assertTrue((job.dir / "spawn.json").exists())                                # authorization came first, then the start
@@ -219,7 +222,7 @@ class LiveStart(LiveWorld):
 
     def drive(self, supervisor):
         for _ in range(200):
-            outcome = supervisor.advance(MAIN, live_start=True)
+            outcome = supervisor.advance(MAIN, valid_until=WALK_EXPIRY)
             if outcome in ("committed", "failed", "cancelled", "stalled"):
                 return outcome
         return outcome
@@ -230,8 +233,8 @@ class LiveStart(LiveWorld):
         self.prepare(first, "inv_slot0001")
         second.prepare(self.order("research_pass", succeed("inv_slot0002"), inv="inv_slot0002", topic=rf.OTHER), live=True)
         two = second.job("inv_slot0002")
-        self.assertEqual(first.advance("inv_slot0001", live_start=True), "running")        # the first intent now owns the one slot
-        outcome = second.advance("inv_slot0002", live_start=True)
+        self.assertEqual(first.advance("inv_slot0001", valid_until=WALK_EXPIRY), "running")        # the first intent now owns the one slot
+        outcome = second.advance("inv_slot0002", valid_until=WALK_EXPIRY)
         self.assertEqual(outcome, "cancelled")
         self.assertFalse((two.dir / "spawn.json").exists())
         self.assertEqual(len(self.audit("dispatch_authorized")), 1)
@@ -246,7 +249,7 @@ class CrashBoundaries(LiveWorld):
         first = self.live_supervisor(fault=crash)
         job = self.prepare(first, steps=[{"op": "hang"}])
         with self.assertRaisesRegex(KeyboardInterrupt, point):
-            first.advance(MAIN, live_start=True)
+            first.advance(MAIN, valid_until=WALK_EXPIRY)
         self.assertEqual(first._await_identity(job, 2)["verdict"], verdict)
         cancel = self.router.request_cancel({"invocation_id": MAIN, "requested_by": "operator", "reason": "stop"})
         self.assertEqual(cancel["status"], "recorded")
@@ -289,7 +292,7 @@ class CrashBoundaries(LiveWorld):
         self.assertEqual((self.spawned(job), self.audit("dispatch_authorized")), (False, []))
         with self.assertRaises(ValueError):                                      # and it cannot be re-prepared as an ordinary order
             self.live_supervisor().prepare(self.order("research_pass", succeed()))
-        self.assertEqual(restarted.advance(MAIN, live_start=True), "running")   # with this call's flag the copy is restored from the order and the start is authorized
+        self.assertEqual(restarted.advance(MAIN, valid_until=WALK_EXPIRY), "running")   # with this call's flag the copy is restored from the order and the start is authorized
         self.assertEqual((self.spawned(job), len(self.audit("dispatch_authorized"))), (True, 1))
         self.assertEqual(job.read("docker-plan.json"), job.read("order.json")["plan"])
 
@@ -300,13 +303,77 @@ class CrashBoundaries(LiveWorld):
         first = self.live_supervisor(fault=die)
         job = self.prepare(first)
         with self.assertRaises(KeyboardInterrupt):
-            first.advance(MAIN, live_start=True)
+            first.advance(MAIN, valid_until=WALK_EXPIRY)
         self.assertEqual(len(self.audit("dispatch_authorized")), 1)
-        restarted = self.live_supervisor()
-        self.assertEqual(restarted.recover().get(MAIN), "live_not_authorized")
+        router = self.router.open(self.root / "store.sqlite3", self.spool, clock=self.clock, dispatch_authority=self.authority)
+        self.addCleanup(router.close)
+        restarted = self.live_supervisor(control=router)
+        with unittest.mock.patch.object(jobs.subprocess, "Popen") as launch:
+            self.assertEqual(restarted.recover().get(MAIN), "live_not_authorized")
+            self.clock.set(WALK_EXPIRY)
+            self.assertEqual(restarted.advance(MAIN, valid_until=WALK_EXPIRY), "live_not_authorized")
+            launch.assert_not_called()
         self.assertFalse(self.spawned(job))
-        self.assertEqual(restarted.advance(MAIN, live_start=True), "running")
+        self.assertEqual(restarted.advance(MAIN, valid_until="2026-09-27T10:01:00Z"), "running")
         self.assertEqual((self.spawned(job), len(self.audit("dispatch_authorized"))), (True, 1))   # the same authorization replayed, no second intent
+
+    def test_authorization_reply_lost_before_journal_save_requires_current_permission_to_replay(self):
+        first = self.live_supervisor()
+        job = self.prepare(first)
+        send, replies = self.router.authorize_dispatch, []
+
+        def lose_reply(request):
+            replies.append(send(request))
+            raise ControlUnavailable("lost reply")
+
+        with (unittest.mock.patch.object(self.router, "authorize_dispatch", side_effect=lose_reply),
+              unittest.mock.patch.object(jobs.subprocess, "Popen") as launch):
+            self.assertEqual(first.advance(MAIN, valid_until=WALK_EXPIRY), "router_unavailable")
+            launch.assert_not_called()
+        self.assertEqual(replies[0]["status"], "authorized")
+        self.assertFalse(job.read("journal.json").get("dispatch"))
+        self.assertEqual(len(self.audit("dispatch_authorized")), 1)
+
+        router = self.router.open(self.root / "store.sqlite3", self.spool, clock=self.clock, dispatch_authority=self.authority)
+        self.addCleanup(router.close)
+        restarted = self.live_supervisor(control=router)
+        self.clock.set(WALK_EXPIRY)
+        with (unittest.mock.patch.object(router, "authorize_dispatch", wraps=router.authorize_dispatch) as authorize,
+              unittest.mock.patch.object(jobs.subprocess, "Popen") as launch):
+            self.assertEqual(restarted.recover()[MAIN], "live_not_authorized")
+            authorize.assert_not_called()
+            self.assertEqual(restarted.advance(MAIN, valid_until=WALK_EXPIRY), "live_not_authorized")
+            self.assertEqual(authorize.call_args.args[0]["valid_until"], WALK_EXPIRY)
+            launch.assert_not_called()
+        self.assertEqual(job.lookup()["verdict"], "not_started")
+        self.assertEqual(restarted.advance(MAIN, valid_until="2026-09-27T10:01:00Z"), "running")
+        self.assertEqual(job.read("journal.json")["dispatch"]["admission_ref"], replies[0]["admission_ref"])
+        self.assertEqual(len(self.audit("dispatch_authorized")), 1)
+
+    def test_live_advance_finishes_unfinished_operator_recovery_without_start_permission(self):
+        def cut(point):
+            if point in ("dispatch_authorized", "recovery_closed"):
+                raise KeyboardInterrupt(point)
+
+        first = self.live_supervisor(fault=cut)
+        job = self.prepare(first)
+        with self.assertRaisesRegex(KeyboardInterrupt, "dispatch_authorized"):
+            first.advance(MAIN, valid_until=WALK_EXPIRY)
+        journal = job.read("journal.json")
+        first._incident(job, journal, "fixture")
+        request = {"invocation_id": MAIN, "incident_since": journal["incident"]["since"],
+                   "requested_by": "operator", "reason": "recover known-unstarted work"}
+        with self.assertRaisesRegex(KeyboardInterrupt, "recovery_closed"):
+            first.recover_incident(request)
+        self.assertIsNotNone(job.read("journal.json")["recovering"])
+        restarted = self.live_supervisor()
+        with unittest.mock.patch.object(jobs.subprocess, "Popen") as launch:
+            self.assertEqual(restarted.advance(MAIN, valid_until=WALK_EXPIRY), "live_not_authorized")
+            launch.assert_not_called()
+        journal = job.read("journal.json")
+        self.assertNotIn("recovering", journal)
+        self.assertEqual((journal["recoveries"][0]["outcome"], journal["budgets"]["recovery"]), ("live_not_authorized", 1))
+        self.assertEqual((job.lookup()["verdict"], len(self.audit("dispatch_authorized"))), ("not_started", 1))
 
     def test_a_live_order_with_no_plan_anywhere_is_cancelled_not_started(self):
         supervisor = self.live_supervisor()
@@ -314,7 +381,7 @@ class CrashBoundaries(LiveWorld):
         stored = job.read("order.json")
         job.write("order.json", {k: v for k, v in stored.items() if k != "plan"})   # partial preparation: the intent survives, the plan does not
         (job.dir / "docker-plan.json").unlink()
-        self.assertEqual(supervisor.advance(MAIN, live_start=True), "cancelled")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "cancelled")
         self.assertEqual((self.spawned(job), self.audit("dispatch_authorized")), (False, []))
 
     def test_a_plan_file_alone_still_marks_an_order_live(self):
@@ -322,7 +389,12 @@ class CrashBoundaries(LiveWorld):
         job = self.prepare(supervisor)
         job.write("order.json", {k: v for k, v in job.read("order.json").items() if k not in ("live", "plan")})   # an order from before the marker existed
         self.assertEqual(supervisor.advance(MAIN), "live_not_authorized")
+        self.clock.set(WALK_EXPIRY)
+        with unittest.mock.patch.object(jobs.subprocess, "Popen") as launch:
+            self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "live_not_authorized")
+            launch.assert_not_called()
         self.assertFalse(self.spawned(job))
+        self.assertEqual(self.audit("dispatch_authorized"), [])
 
     def test_cancelling_or_expiring_an_unstarted_live_order_does_not_wait_for_a_backend_end_that_cannot_come(self):
         supervisor = self.live_supervisor()
@@ -332,6 +404,230 @@ class CrashBoundaries(LiveWorld):
         self.router.request_cancel({"invocation_id": MAIN, "requested_by": "operator", "reason": "stop"})
         self.assertEqual(supervisor.advance(MAIN), "cancelled")
         self.assertFalse(self.spawned(job))
+
+
+class StartFence(LiveWorld):
+    def assert_unstarted(self, job, settled=None):
+        reopened = jobs.Job(job.dir.parent, job.handle)
+        self.assertEqual(reopened.lookup()["verdict"], "not_started")
+        self.assertEqual(reopened.read("journal.json").get("settled"), settled)
+        self.assertIsNone(reopened.read("docker-complete.json"))
+        self.assertEqual(self.audit("dispatch_result"), [])
+        (intent,) = self.audit("dispatch_authorized")
+        self.assertEqual(intent["upper_minor_units"], 400)
+        self.assertEqual(self.audit("dispatch_stopped"), [])
+
+    def test_expiry_after_authorization_leaves_attempt_and_slot_occupied_without_debiting_spawn(self):
+        def expire(point):
+            if point == "dispatch_authorized":
+                self.clock.set(WALK_EXPIRY)
+
+        supervisor = self.live_supervisor(fault=expire)
+        job = self.prepare(supervisor)
+        with unittest.mock.patch.object(jobs.subprocess, "Popen") as launch:
+            self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "live_not_authorized")
+            self.assertNotIn("spawn", job.read("journal.json")["budgets"])
+            self.assertIsNone(job.read("spawn.json"))
+            self.assert_unstarted(job)
+            self.to_queued(rf.OTHER)
+            other = self.order("research_pass", [], inv="inv_slot0002", topic=rf.OTHER)
+            self.assertEqual(supervisor.submit(other, live=True, valid_until="2026-09-27T10:01:30Z"), "cancelled")
+            launch.assert_not_called()
+        (cancel,) = self.audit("cancel_requested")
+        self.assertEqual(cancel["reason"], "dispatch refused: dispatch_slot_occupied")
+        self.assertEqual(len(self.audit("dispatch_authorized")), 1)
+
+    def test_cancellation_observed_after_authorization_wins_over_expiry(self):
+        def cancel(point):
+            if point == "dispatch_authorized":
+                self.clock.set(WALK_EXPIRY)
+                out = self.router.request_cancel({"invocation_id": MAIN, "requested_by": "operator", "reason": "stop"})
+                self.assertEqual(out["status"], "recorded")
+
+        supervisor = self.live_supervisor(fault=cancel)
+        job = self.prepare(supervisor)
+        with unittest.mock.patch.object(jobs.subprocess, "Popen") as launch:
+            self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "cancelled")
+            launch.assert_not_called()
+        self.assertTrue(job.read("journal.json")["unlaunched"])
+        self.assert_unstarted(job, "cancelled")
+
+    def test_router_expiry_refusal_still_checks_cancellation_before_returning(self):
+        supervisor = self.live_supervisor()
+        job = self.prepare(supervisor)
+        send = self.router.authorize_dispatch
+
+        def cancel_during_authorize(request):
+            self.clock.set(WALK_EXPIRY)
+            self.assertEqual(self.router.request_cancel({
+                "invocation_id": MAIN, "requested_by": "operator", "reason": "cancel during authorization",
+            })["status"], "recorded")
+            reply = send(request)
+            self.assertEqual(reply["reason"], "live_not_authorized")
+            return reply
+
+        with (unittest.mock.patch.object(self.router, "authorize_dispatch", side_effect=cancel_during_authorize),
+              unittest.mock.patch.object(jobs.subprocess, "Popen") as launch):
+            self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "cancelled")
+            launch.assert_not_called()
+        self.assertEqual((job.lookup()["verdict"], job.read("journal.json")["settled"]), ("not_started", "cancelled"))
+        self.assertEqual((self.audit("dispatch_authorized"), self.audit("dispatch_result")), ([], []))
+
+    def test_job_deadline_crossing_at_the_spawn_hook_wins_over_expiry(self):
+        def expire(point):
+            if point == "spawning":
+                self.clock.set(WALK_EXPIRY)
+
+        supervisor = self.live_supervisor(fault=expire)
+        order = self.order("research_pass", [], deadline=WALK_EXPIRY, lease_expires=rf.DEADLINE)
+        job = supervisor.job(MAIN)
+        with unittest.mock.patch.object(jobs.subprocess, "Popen") as launch:
+            self.assertEqual(supervisor.submit(order, live=True, valid_until=WALK_EXPIRY), "failed")
+            launch.assert_not_called()
+        self.assert_unstarted(job, "failed")
+        self.assertTrue(job.read("journal.json")["unlaunched"])
+        self.assertNotIn("spawn", job.read("journal.json")["budgets"])
+        self.assertEqual(job.read("spawn.json"), {"attempts": 1, "failed": 1})
+
+    def test_expiry_while_opening_log_balances_only_new_marker_after_os_refusal(self):
+        supervisor = self.live_supervisor()
+        job = self.prepare(supervisor)
+        with unittest.mock.patch.object(jobs.subprocess, "Popen", side_effect=OSError("launcher refused")):
+            self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "launching")
+        self.assertEqual(job.read("spawn.json"), {"attempts": 1, "failed": 1})
+
+        def late_open(path, *args, **kwargs):
+            log = open(path, *args, **kwargs)
+            if Path(path).name == "launcher.log":
+                self.clock.set(WALK_EXPIRY)
+            return log
+
+        with (unittest.mock.patch.object(jobs, "open", side_effect=late_open, create=True),
+              unittest.mock.patch.object(jobs.subprocess, "Popen") as launch):
+            self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "live_not_authorized")
+            launch.assert_not_called()
+        self.assertEqual(job.read("spawn.json"), {"attempts": 2, "failed": 2})
+        self.assertEqual(job.read("journal.json")["budgets"]["spawn"], 1)
+        self.assert_unstarted(job)
+
+    def test_balance_write_error_leaves_uncertain_marker_and_spent_budget(self):
+        def expire(point):
+            if point == "spawning":
+                self.clock.set(WALK_EXPIRY)
+
+        supervisor = self.live_supervisor(fault=expire)
+        job = self.prepare(supervisor)
+        write = jobs.Job.write
+
+        def fail_balance(job, name, record):
+            if name == "spawn.json" and record["failed"]:
+                raise OSError("balancing write failed")
+            return write(job, name, record)
+
+        with (unittest.mock.patch.object(jobs.Job, "write", fail_balance),
+              unittest.mock.patch.object(jobs.subprocess, "Popen") as launch):
+            self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "write_failed")
+            launch.assert_not_called()
+        self.assert_uncertain_write(job, "unstarted")
+
+    def test_log_close_error_after_popen_leaves_uncertain_marker_and_spent_budget(self):
+        supervisor = self.live_supervisor()
+        job = self.prepare(supervisor)
+        popen = jobs.subprocess.Popen
+        started = []
+
+        def start(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            started.append(child)
+            self.addCleanup(child.wait, timeout=10)
+            return child
+
+        @contextmanager
+        def broken_close(*args, **kwargs):
+            with open(*args, **kwargs) as log:
+                yield log
+            raise OSError("launcher log close failed")
+
+        def injected_open(path, *args, **kwargs):
+            opener = broken_close if Path(path).name == "launcher.log" else open
+            return opener(path, *args, **kwargs)
+
+        with (unittest.mock.patch.object(jobs, "open", side_effect=injected_open, create=True),
+              unittest.mock.patch.object(jobs.subprocess, "Popen", side_effect=start)):
+            self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "write_failed")
+        (child,) = started
+        self.assertEqual(child.wait(timeout=10), 0)
+        self.assert_uncertain_write(job, "exited")
+
+    def assert_uncertain_write(self, job, verdict):
+        reopened = jobs.Job(job.dir.parent, job.handle)
+        self.assertEqual(reopened.lookup()["verdict"], verdict)
+        self.assertEqual(reopened.read("spawn.json"), {"attempts": 1, "failed": 0})
+        journal = reopened.read("journal.json")
+        self.assertEqual((journal["budgets"]["spawn"], journal["budgets"]["write"]), (1, 1))
+        self.assertFalse(journal.get("unlaunched"))
+        self.assertNotIn("spawn_refused", journal)
+        self.assertEqual((len(self.audit("dispatch_authorized")), self.audit("dispatch_result")), (1, []))
+
+    def test_parallel_permissionless_advance_neither_borrows_nor_clears_live_permission(self):
+        control = serial.Relay(self.router)
+        live_gate, observer_gate = serial.Pause("live"), serial.Pause("observer")
+        supervisor = self.live_supervisor(control=control)
+        first = self.prepare(supervisor)
+        self.to_queued(rf.OTHER)
+        other = self.order("research_pass", [], inv="inv_slot0002", topic=rf.OTHER)
+        supervisor.prepare(other, live=True)
+        gate = supervisor._live_gate
+
+        def pause_gate(*args):
+            live_gate.here()
+            observer_gate.here()
+            return gate(*args)
+
+        def finished(caller):
+            return not caller.thread.is_alive()
+
+        callers = []
+        with unittest.mock.patch.object(supervisor, "_live_gate", side_effect=pause_gate):
+            try:
+                live = serial.Caller("live", lambda: supervisor.advance(MAIN, valid_until=WALK_EXPIRY))
+                callers.append(live)
+                control.serve(live_gate.reached.is_set, 10)
+                self.assertTrue(live_gate.reached.is_set())
+                observer = serial.Caller("observer", lambda: supervisor.advance(other.invocation_id))
+                callers.append(observer)
+                control.serve(observer_gate.reached.is_set, 10)
+                self.assertTrue(observer_gate.reached.is_set())
+                live_gate.resume.set()
+                control.serve(lambda: finished(live), 10)
+                self.assertTrue(finished(live))
+            finally:
+                live_gate.resume.set()
+                observer_gate.resume.set()
+                control.serve(lambda: all(map(finished, callers)), 10)
+        self.assertEqual((live.raised, live.result, observer.raised, observer.result), (None, "running", None, "live_not_authorized"))
+        self.assertEqual(first.read("spawn.json"), {"attempts": 1, "failed": 0})
+        self.assertEqual(supervisor.job(other.invocation_id).lookup()["verdict"], "not_started")
+
+    def test_nested_delegate_neither_inherits_nor_clears_its_parents_live_permission(self):
+        outcomes = []
+
+        def nested(point):
+            if point == "dispatch_authorized":
+                outcomes.append(supervisor.advance(MAIN))
+
+        supervisor = self.live_supervisor(fault=nested)
+        parent = self.prepare(supervisor, inv=PARENT, steps=[{"op": "hang"}])
+        supervisor.prepare(self.order("delegate", []), live=True)
+        try:
+            outcome = supervisor.advance(PARENT, valid_until=WALK_EXPIRY)
+        except ValueError as failure:
+            self.fail(f"parent lost its walk permission during delegate advance: {failure}")
+        self.assertEqual(outcome, "running")
+        self.assertEqual(outcomes, ["live_not_authorized"])
+        self.assertEqual(parent.read("spawn.json"), {"attempts": 1, "failed": 0})
+        self.assertEqual(supervisor.job(MAIN).lookup()["verdict"], "not_started")
+        self.assertEqual(len(self.audit("dispatch_authorized")), 1)
 
 
 class RealRoute(LiveWorld):
@@ -357,11 +653,11 @@ class RealRoute(LiveWorld):
         job.write("runner-start.json", {"State": {"StartedAt": "2026-09-27T10:00:05.123456789Z"}})
         job.write("docker-complete.json", {"origin": job.read("docker-plan.json")["origin"], "refs": [],
                                            "disposition": {"disposition": "credentials_rejected", "reason": "relay_401"}})
-        self.assertEqual(supervisor.advance(MAIN, live_start=True), "running")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "running")
         for _ in range(200):
             if job.read("journal.json").get("collected"):
                 break
-            supervisor.advance(MAIN, live_start=True)
+            supervisor.advance(MAIN, valid_until=WALK_EXPIRY)
         record = job.read("journal.json")["collected"]["record"]
         result = self.authority.result("adm", record["content_hash"])
         self.assertEqual(result["rejection"]["started_at"], "2026-09-27T10:00:05Z")
@@ -418,11 +714,11 @@ class FailedEnd(LiveWorld):
         name = "evidence-" + canonical.bytes_digest(data)[len("sha256:"):] + ".txt"
         job = self.prepare(supervisor, steps=[{"op": "write", "name": name, "hex": data.hex()}, {"op": "hang"}])
         self.finish_backend(job)
-        self.assertEqual(supervisor.advance(MAIN, live_start=True), "running")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "running")
         with unittest.mock.patch("gen2.supervisor.docker_cli.contain_job"):
             self.router.request_cancel({"invocation_id": MAIN, "requested_by": "operator", "reason": "stop"})
             for _ in range(200):
-                supervisor.advance(MAIN, live_start=True)
+                supervisor.advance(MAIN, valid_until=WALK_EXPIRY)
                 if job.read("journal.json").get("collected"):
                     break
         collected = job.read("journal.json")["collected"]
@@ -440,7 +736,7 @@ class ContainedEnd(LiveWorld):
         job = self.prepare(supervisor, inv=inv, steps=[{"op": "write", "name": "ready", "text": ""}, {"op": "hang"}])
         job.write("docker-plan.json", {**job.read("docker-plan.json"), "fixture": {"Id": self.FIXTURE}})   # the fixture route's protected plan owes a fixture ID
         job.write("docker.json", {})   # what `DockerCLI` leaves before its first command: an intact, empty mutation history
-        self.assertEqual(supervisor.advance(inv, live_start=True), "running")
+        self.assertEqual(supervisor.advance(inv, valid_until=WALK_EXPIRY), "running")
         self.wait_for_file("scratch/ready", inv)
         return supervisor, job
 
@@ -475,7 +771,7 @@ class ContainedEnd(LiveWorld):
         self.assertEqual(self.audit("dispatch_result_unrecorded"), [])
         second = self.live_supervisor()
         second.prepare(self.order("research_pass", succeed("inv_slot0002"), inv="inv_slot0002", topic=rf.OTHER), live=True)
-        self.assertEqual(second.advance("inv_slot0002", live_start=True), "running")       # the next invocation is authorized
+        self.assertEqual(second.advance("inv_slot0002", valid_until=WALK_EXPIRY), "running")       # the next invocation is authorized
 
     def enter_unknown(self):
         grant = self.journal()["grant"]
@@ -673,7 +969,7 @@ class CollectionRefusal(RealRoute):
             (self.root / "rejected").write_text("")
         supervisor.prepare(order, live=True)
         job = supervisor.job(MAIN)
-        self.assertEqual(supervisor.advance(MAIN, live_start=True), "running")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "running")
         for _ in range(600):
             if (job.dir / "exit.json").exists():
                 break
@@ -725,7 +1021,7 @@ class CollectionRefusal(RealRoute):
         self.assertEqual(self.value("SELECT state FROM invocations WHERE invocation_id = ?", MAIN), "failed")
         again = self.live_supervisor()
         again.prepare(self.order("research_pass", succeed("inv_slot0002"), inv="inv_slot0002", topic=rf.OTHER), live=True)
-        self.assertEqual(again.advance("inv_slot0002", live_start=True), "cancelled")   # route-wide: another topic's dispatch is refused, nothing started
+        self.assertEqual(again.advance("inv_slot0002", valid_until="2026-09-27T10:01:30Z"), "cancelled")   # route-wide: another topic's dispatch is refused, nothing started
         self.assertFalse((again.job("inv_slot0002").dir / "spawn.json").exists())
         (cancel,) = [json.loads(r[0]) for r in self.rows("SELECT detail FROM audit_events WHERE kind = 'cancel_requested' AND invocation_id = ?", "inv_slot0002")]
         self.assertEqual(cancel["reason"], "dispatch refused: provider_rejection_stopped")   # the retained route history, not the capability hold alone
@@ -859,7 +1155,7 @@ class ExpiredRecord(LiveWorld):
         supervisor = self.live_supervisor()
         self.prepare(supervisor)
         self.authority.retire()
-        self.assertEqual(supervisor.advance(MAIN, live_start=True), "cancelled")
+        self.assertEqual(supervisor.advance(MAIN, valid_until=WALK_EXPIRY), "cancelled")
         self.assertEqual(self.audit("dispatch_authorized"), [])
 
 

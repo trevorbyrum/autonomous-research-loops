@@ -554,6 +554,13 @@ The release binds that order as a tool-less diagnostic order on a dedicated disp
 Each of those three answers is checked before its action. Every other order is refused as if no record were loaded. The Router's own predicates still apply unchanged: one concurrent attempt, one total attempt in the store, the ceiling, the
 deadline, the route-wide rejection block and the trial stop. The experiment runs in a control store with no prior dispatch facts.
 
+**Walk expiry.** The acting caller fixes the UTC `valid_until` at release. For issue it takes the earliest of send time plus 60 seconds, the released policy deadline and any earlier fixture launch cutoff.
+A fixture before tick takes the earlier of send time plus 60 seconds and the released `not_before`. Queuing, retry and recovery carry no renewal.
+After the Router acquires its write lock, it checks the original expiry before replay. A new authorization requires the same receiver instant to be inside the experiment window and strictly before the expiry.
+An expiry more than 120 seconds ahead of the receiver is invalid. The supervisor samples its local clock again immediately before starting a known-unstarted launcher, including when the journal already has an authorization reference.
+An expired call leaves any committed intent, occupied slot and possible U in place. A child that already started can still finish and record its result.
+This uses a stable same-host UTC clock. A decision before expiry can commit afterward, and a process can pause after the final start check. Provider receipt time is outside this bound.
+
 **Outcomes.** DEBT-004 passes only when the independent verifier accepts a receipt showing, for that one invocation on the real route: exactly one relay row to the pinned upstream with status 401 from upstream; a non-zero runner exit; a
 confirmed end; a current-origin `dispatch_result` carrying the rejection and charging U; the dated `failing` fact; the owned typed hold; and terminal FAILED with retained evidence. Any other end leaves DEBT-004 open: an accepted credential, a
 transport failure, an unknown or ambiguous end, a classified rejection the Router did not record, any fixture-route run, the authorization itself, and loading the record. An accepted credential retains the observed outcome and the full U,

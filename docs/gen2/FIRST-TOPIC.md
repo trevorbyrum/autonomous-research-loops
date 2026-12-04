@@ -110,7 +110,7 @@ python -m gen2.app.cli call apply_operator_decision "$GEN2_FIRST_TOPIC_DIR/brief
 
 ## Walk to scope and review the report
 
-**Walk permission:** `live=true` (the CLI's `--live`) selects the network-capable discovery entry for newly issued discovery jobs. This choice persists per job: later non-live ticks neither revoke it nor stop a deferred start. This is distinct from the model per-call live gate. Use explicit cancellation to stop existing work: read its invocation id from status and call `request_cancel` with `invocation_id` and `reason`, then observe the confirmed end. Omitting `--live` is not cancellation. Submit the reviewed cancellation body with `python -m gen2.app.cli call request_cancel FILE`; it carries no caller authority fields.
+**Walk permission.** The CLI's `--live` sends `live: true` and fixes a UTC `valid_until` 60 seconds ahead for each newly released tick. The Router and supervisor check that permission before authorizing and starting model work, respectively. A live tick also selects the network-capable discovery entry for any discovery job it issues. That selection persists with the job and can be used by a deferred start. To cancel existing work, read its invocation id from status, send `invocation_id` and `reason` via `python -m gen2.app.cli call request_cancel FILE`, and observe the confirmed end.
 
 ```sh
 export GEN2_FIRST_TOPIC_ID="$(python -c 'import json,os; print(json.load(open(os.environ["GEN2_FIRST_TOPIC_DIR"]+"/topic.json"))["topic_id"])')"

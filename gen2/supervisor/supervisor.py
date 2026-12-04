@@ -8,6 +8,7 @@ import hashlib
 import re
 import sys
 import time
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -161,7 +162,7 @@ class Supervisor:
                  recorders: Mapping[str, Callable] | None = None, dispatch=None) -> None:
         self.control = control
         self.dispatch = dispatch   # a gen2.supervisor.authority.QualifiedAuthority, or None: every live order then refuses, as before
-        self._live_start = False   # set by advance(live_start=True) for that call only: the operator's per-call permission to start a live child
+        self._valid_until: ContextVar[str | None] = ContextVar("valid_until", default=None)
         self.recorders = dict(recorders or {})  # "kind/purpose" -> idempotent (control, order, grant, scratch) -> None
         self.spool = spool
         self.jobs_root = Path(jobs_root)
@@ -201,9 +202,9 @@ class Supervisor:
         if live and job.read("docker-plan.json") is None:
             job.write("docker-plan.json", plan)   # the backend's copy; the start gate re-materializes it from the order if a crash lost it
 
-    def submit(self, order: WorkOrder, *, live: bool = False) -> str:
+    def submit(self, order: WorkOrder, *, live: bool = False, valid_until: str | None = None) -> str:
         self.prepare(order, live=live)
-        return self.advance(order.invocation_id, live_start=live)
+        return self.advance(order.invocation_id, valid_until=valid_until if live else None)
 
     def recover(self) -> dict[str, str]:
         """Resume each job under its lock without refilling spent budgets (L-6; Astra 1c A5)."""
@@ -277,29 +278,30 @@ class Supervisor:
 
     def _recovering(self, job: jobs.Job, order: dict, journal: dict) -> dict:
         """Finish the recorded operator recovery under the job lock without drawing another allowance (Astra 1e-repair re-review 1)."""
-        entry, inv = journal["recovering"], order["invocation_id"]
-        self._fault("recovery_recorded")
-        collected, identity = journal.get("collected"), job.read("identity.json")
-        plan = docker_cli._read(job, "docker-plan.json")
-        if (collected and collected["observation"]["descendants"]["handling"] == "unconfirmed" and identity
-                and (not collected.get("rehandled") or (plan and not collected["rehandled"].get("evidence_ref")))):
-            ended = (self._end_job(job, identity, journal) if collected.get("terminated") or (journal.get("dispatch") and plan is None)
-                     else self._end_group(job, identity))
-            entry["termination"] = {"at": self._now(), "descendants": self._handled(ended)}
-            if not ended["confirmed"]:
-                self._recovered(job, journal, "termination_unconfirmed")
-                return _refusal("termination_unconfirmed", f"{inv}'s termination is still unconfirmed; the incident stays open",
-                                termination=entry["termination"])
-            collected["rehandled"] = {**entry["termination"], "requested_by": entry["requested_by"],
-                                      "origin": (plan or {}).get("origin"), "evidence_ref": collected["record"]["content_hash"]}
-        if (journal.get("incident") or {}).get("since") == entry["incident"]["since"]:
-            journal["incident"] = None
-        self._save(job, journal)  # the fresh handling and the incident's closure, together
-        self._fault("recovery_closed")
-        outcome = self._advance(job, order, journal)
-        self._fault("recovery_advanced")
-        journal = self._journal(job)  # the durable journal, under the lock: the advance may have saved a copy of its own (_write_failed)
-        return {"status": "resumed", "invocation_id": inv, **self._recovered(job, journal, outcome)}
+        with self._permission(None):
+            entry, inv = journal["recovering"], order["invocation_id"]
+            self._fault("recovery_recorded")
+            collected, identity = journal.get("collected"), job.read("identity.json")
+            plan = docker_cli._read(job, "docker-plan.json")
+            if (collected and collected["observation"]["descendants"]["handling"] == "unconfirmed" and identity
+                    and (not collected.get("rehandled") or (plan and not collected["rehandled"].get("evidence_ref")))):
+                ended = (self._end_job(job, identity, journal) if collected.get("terminated") or (journal.get("dispatch") and plan is None)
+                         else self._end_group(job, identity))
+                entry["termination"] = {"at": self._now(), "descendants": self._handled(ended)}
+                if not ended["confirmed"]:
+                    self._recovered(job, journal, "termination_unconfirmed")
+                    return _refusal("termination_unconfirmed", f"{inv}'s termination is still unconfirmed; the incident stays open",
+                                    termination=entry["termination"])
+                collected["rehandled"] = {**entry["termination"], "requested_by": entry["requested_by"],
+                                          "origin": (plan or {}).get("origin"), "evidence_ref": collected["record"]["content_hash"]}
+            if (journal.get("incident") or {}).get("since") == entry["incident"]["since"]:
+                journal["incident"] = None
+            self._save(job, journal)  # the fresh handling and the incident's closure, together
+            self._fault("recovery_closed")
+            outcome = self._advance(job, order, journal)
+            self._fault("recovery_advanced")
+            journal = self._journal(job)  # the durable journal, under the lock: the advance may have saved a copy of its own (_write_failed)
+            return {"status": "resumed", "invocation_id": inv, **self._recovered(job, journal, outcome)}
 
     def _recovered(self, job: jobs.Job, journal: dict, outcome: str) -> dict:
         """The unfinished recovery recorded finished, with its outcome."""
@@ -341,9 +343,9 @@ class Supervisor:
         return found
 
 
-    def advance(self, invocation_id: str, *, live_start: bool = False) -> str:
+    def advance(self, invocation_id: str, *, valid_until: str | None = None) -> str:
         """Advance under the parent-before-delegate lock, finishing any unfinished recovery first (L-6, L-8; Astra 1e-repair re-review 1).
-        `live_start` is the operator's permission, for this call only, to start a live child; a stored live order is never authorization."""
+        `valid_until` bounds this call's permission to authorize and start a live child."""
         job = self.job(invocation_id)
         order = job.read("order.json")
         if order is None:
@@ -351,15 +353,20 @@ class Supervisor:
         try:
             with self._exclusive(order):
                 journal = self._journal(job)  # read under the lock: every write of this advance rests on it (_save)
-                self._live_start = live_start
-                try:
-                    if journal.get("recovering"):
-                        return self._recovering(job, order, journal).get("outcome", "stalled")
+                if journal.get("recovering"):
+                    return self._recovering(job, order, journal).get("outcome", "stalled")
+                with self._permission(valid_until if instants.is_utc_instant(valid_until) else None):
                     return self._advance(job, order, journal)
-                finally:
-                    self._live_start = False
         except Busy as busy:
             return str(busy)
+
+    @contextlib.contextmanager
+    def _permission(self, valid_until: str | None):
+        token = self._valid_until.set(valid_until)
+        try:
+            yield
+        finally:
+            self._valid_until.reset(token)
 
     def _advance(self, job: jobs.Job, order: dict, journal: dict) -> str:
         if journal.get("settled"):
@@ -903,9 +910,10 @@ class Supervisor:
                 refuse_live_profile()   # no authority wired: closed, before anything else is read
             if self._unlaunchable(order, status):  # the router's current launch-admission check, read before every actual start (L-7)
                 return self._end_unlaunched(job, order, journal, grant, status)
+            gate, guard = None, None
             if live:   # the authority's gate, after a cancellation (which it may itself request) is honoured
                 gate = self._live_gate(job, order, journal, grant)
-                if gate is not None:
+                if gate not in (None, "live_not_authorized"):
                     return gate
                 status = self._status(job, journal, grant)   # the gate may just have made the intent durable: the Router's own start check now covers it
                 if self._unlaunchable(order, status):
@@ -913,13 +921,32 @@ class Supervisor:
             refused = status["launch_admission"]
             if refused is not None:  # recorded launch intent is not renewed authority: a recovery or a retried start is checked again
                 return self._refused_launch(job, journal, grant, refused["reason"])
+            if live:
+                expiry = instants.utc_instant_ns(self._valid_until.get())
+                guard = lambda: self._start_refusal(order, expiry)
+                reason = guard()
+                if reason == "deadline_passed":
+                    return self._end_unlaunched(job, order, journal, grant, status)
+                if gate or reason:
+                    return "live_not_authorized"
+            spawn_used = journal["budgets"].get("spawn")
             if not self._spend(job, journal, "spawn"):
                 self._exhausted(job, journal, "spawn", journal.get("spawn_refused"), None)
                 return self._end(job, order, journal, grant, "failed", self._unrun("spawn_failed", "the launcher could not be started within the spawn budget"),
                                  "job_handle_lookup")
             try:
-                self._children[job.handle] = job.spawn(list(self.launcher), before_start=lambda: self._fault("spawning"))
-            except OSError as refused:  # the start is recorded as refused (spawn.json): the next advance tries again, on budget
+                self._children[job.handle] = job.spawn(list(self.launcher), before_start=lambda: self._fault("spawning"), guard=guard)
+            except jobs.StartVeto as veto:
+                if spawn_used is None:
+                    journal["budgets"].pop("spawn")
+                else:
+                    journal["budgets"]["spawn"] = spawn_used
+                self._save(job, journal)
+                if str(veto) == "deadline_passed":
+                    return self._end_unlaunched(job, order, journal, grant, status)
+                return "live_not_authorized"
+            except jobs.StartRefused as failure:  # the next advance retries the durably refused start, on budget
+                refused = failure.__cause__
                 journal["spawn_refused"] = {"reason": "spawn_refused", "detail": f"{type(refused).__name__}: {refused}"[:500]}
                 self._save(job, journal)
                 raise Waiting("launching") from None
@@ -934,14 +961,21 @@ class Supervisor:
         # never recorded one): the outcome is unknown until the job is looked up or its group terminated (L-3, L-4)
         return self._enter_unknown(job, order, journal, grant, status, "spawn_uncertain")
 
+    def _start_refusal(self, order, expiry: int) -> str | None:
+        now = instants.utc_instant_ns(self._now())
+        if now >= instants.utc_instant_ns(order["deadline_at"]):
+            return "deadline_passed"
+        return instants.walk_permission(expiry, now)
+
     def _live_gate(self, job, order, journal, grant) -> str | None:
         """A live child starts only with an authority wired, this call's permission, and the Router's authorization of THIS dispatch (the
-        slot, the route-wide rejection block, the trial stop, the ceiling and the attempts: the Router's predicates, not a copy). A refusal
-        ends the job cancelled, fail closed; a replayed authorization grants no second send. Returns the job's end, or None to go on."""
+        slot, the route-wide rejection block, the trial stop, the ceiling and the attempts). Expiry leaves the job pending. Other Router
+        refusals cancel the job. A replayed authorization grants no second send. Returns None to go on."""
         if self.dispatch is None:
             refuse_live_profile()
-        if not self._live_start:
-            raise Waiting("live_not_authorized")   # recovery and every call without the operator's flag stop here: nothing is written, nothing starts
+        valid_until = self._valid_until.get()
+        if valid_until is None:
+            raise Waiting("live_not_authorized")
         if job.read("docker-plan.json") is None:   # a crash lost the backend's copy; the order carries the plan. An order with no plan is incomplete preparation
             if not isinstance(order.get("plan"), dict):
                 journal["unlaunched"] = True
@@ -951,8 +985,11 @@ class Supervisor:
             if not self.dispatch.admits(grant["invocation_id"]):
                 journal["unlaunched"] = True      # nothing was started and nothing will be: its cancellation has no backend end to confirm
                 return self._cancel_self(job, journal, grant, "dispatch refused: profile_qualification_unavailable")
-            request = {"capability_id": grant["capability_id"], "invocation_id": grant["invocation_id"], "run_id": self.dispatch.run_id, "attempt": 1}
+            request = {"capability_id": grant["capability_id"], "invocation_id": grant["invocation_id"], "run_id": self.dispatch.run_id, "attempt": 1,
+                       "valid_until": valid_until}
             reply = self._call(job, journal, "authorize_dispatch", request)
+            if reply.get("reason") == "live_not_authorized":
+                return "live_not_authorized"
             if reply.get("status") not in ("authorized", "replayed"):
                 journal["unlaunched"] = True
                 return self._cancel_self(job, journal, grant, f"dispatch refused: {reply.get('reason')}")

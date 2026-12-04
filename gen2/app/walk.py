@@ -15,6 +15,7 @@ from typing import Callable, Mapping
 
 from gen2.app import compose, workflow
 from gen2.app.driver import Driver
+from gen2.core import instants
 from gen2.exec.common import Refused
 from gen2.router.schemas import SchemaSet
 from gen2.supervisor.isolation import LiveProfileRefused
@@ -34,13 +35,18 @@ class Walker:
         self._make_driver = make_driver
 
     def walk(self, request: Mapping) -> dict:
-        """{topic_id, live?} -> {status: ok, action: issue|advance|wait|stop|done, code?, command?}, or {status: refused, reason}. One tick.
+        """{topic_id, live?, valid_until?} -> {status: ok, action: issue|advance|wait|stop|done, code?, command?}, or {status: refused, reason}. One tick.
         `live` is the exact boolean true, default off. It selects the network-capable discovery entry for newly issued discovery jobs; that selection persists with the job (later non-live ticks neither revoke it nor prevent a deferred start; stop existing work by explicit cancellation). It is distinct from the model per-call dispatch gate."""
-        if (not isinstance(request, Mapping) or not {"topic_id"} <= set(request) <= {"topic_id", "live"} or not isinstance(request["topic_id"], str)
+        if (not isinstance(request, Mapping) or not {"topic_id"} <= set(request) <= {"topic_id", "live", "valid_until"} or not isinstance(request["topic_id"], str)
                 or not TOPIC.match(request["topic_id"]) or type(request.get("live", False)) is not bool):
             return {"status": "refused", "reason": "request_invalid"}
+        live, valid_until = request.get("live", False), request.get("valid_until")
+        if (live and (not instants.is_utc_instant(valid_until) or instants.walk_permission(
+                instants.utc_instant_ns(valid_until), instants.utc_instant_ns(instants.utc_now())) == "request_invalid")
+                or not live and "valid_until" in request):
+            return {"status": "refused", "reason": "request_invalid"}
         try:
-            action = self._make_driver(request["topic_id"], live=request.get("live", False)).tick()
+            action = self._make_driver(request["topic_id"], live=live, valid_until=valid_until).tick()
         except tuple(kind for kind, _ in FAILURES) as error:
             return {"status": "stopped", "code": next(word for kind, word in FAILURES if isinstance(error, kind))}
         if isinstance(action, workflow.Wait):
@@ -60,10 +66,10 @@ def validate(name: str, document: object) -> None:
 def driver_factory(station, composition: compose.Composition, environ: Mapping[str, str]) -> Callable[..., Driver]:
     """The driver for one topic, built per call from the opened station (the active bundle and the kits are read fresh each time)."""
     # Selection is pinned in each new discovery order; a later non-live tick does not revoke that job's network access.
-    def make(topic_id: str, live: bool = False) -> Driver:
+    def make(topic_id: str, live: bool = False, valid_until: str | None = None) -> Driver:
         bundle = station.router.status({})["config_bundles"]["active"]["bundle_hash"]
         kits = composition.kits(topic_id, lanes=LANES, gateway=GATEWAY, validate=validate)
         return Driver(station, topic_id=topic_id, bundle_hash=bundle, kits=kits, prompt_dir=Path(environ.get("GEN2_PROMPTS", PROMPTS)),
                       discovery_module="gen2.app.discovery" if live else "gen2.discovery.child",
-                      discovery_env={k: environ[k] for k in DISCOVERY if k in environ}, live_env={k: environ[k] for k in LIVE if k in environ}, live=live, say=lambda line: None)
+                      discovery_env={k: environ[k] for k in DISCOVERY if k in environ}, live_env={k: environ[k] for k in LIVE if k in environ}, live=live, valid_until=valid_until, say=lambda line: None)
     return make
