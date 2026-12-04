@@ -1,0 +1,10 @@
+services:
+  relay:
+    image: docker.io/library/nginx@sha256:09ab424a8c788f8d0fe3a64429f6d19dfa526885c8609b748d0943a75dcb9f8c
+    volumes: ["${GEN2_RELAY_EVIDENCE:?original relay generation}:/evidence", "${GEN2_CONFIG_ROOT:?configuration root}/relay-fixture.conf:/etc/gen2/nginx.conf:ro"]
+  fixture:
+    image: &fixture-image sha256:${GEN2_FIXTURE_ID:?64-hex fixture image ID}
+    volumes: ["${GEN2_FIXTURE_EVIDENCE:?original model generation}:/evidence"]
+  source-fixture:
+    image: *fixture-image
+    volumes: ["${GEN2_SOURCE_EVIDENCE:?original source generation}:/evidence"]

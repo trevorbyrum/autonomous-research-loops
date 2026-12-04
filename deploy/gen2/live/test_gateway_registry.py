@@ -105,6 +105,7 @@ def render(*files):
     env.update({f"GEN2_{role}_EVIDENCE": "/data/" + role.lower() for role in ("RELAY", "FIXTURE", "SOURCE")})
     with mock.patch.dict(os.environ, env, clear=True):
         argv = build.compose_command("--env-file", os.devnull, "--profile", "offline", "-f", str(ROOT / "compose.yaml"),
+                                     "-f", str(ROOT / "compose.offline.yaml"),
                                      *(arg for name in files for arg in ("-f", str(ROOT / name))),
                                      "config", "--no-env-resolution", "--format", "json")
     return json.loads(subprocess.check_output(argv, env=env, stderr=subprocess.PIPE, timeout=10))
