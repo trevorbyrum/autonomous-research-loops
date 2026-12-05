@@ -45,10 +45,11 @@ Before this entry, the operator had accepted no mitigation. The record: the two 
 - kind: mitigation
 - status: open
 - owner: phase 2
-- what: The engine does not bind a walk to the phase that released it. An accepted but stalled before walk can resume inside the send window and authorize the first dispatch with no admitted issue unit, passed before verdict or issue marker; a delayed issue walk can charge after the caller has held. The accepted mitigation, for fixture-only R0, is that the operator stops the bound engine by hand on any unconfirmed before or issue walk; this is best-effort, with no hard bound that the engine exits in time. The root fix is receiver-side: bind before's non-dispatch permission and issue's release validity at the engine's authorization decision, and define how expiry or revocation is ordered against durable authorization. It needs a rebuild. **Required before the attended send** (real provider). Where that rebuild sits, given the one-rebuild-after-the-send ruling, is decided at that gate. File: not recorded. Owner lane: not recorded. Owning task: not recorded in the source (the `phase 2` owner field is only the register's required container, matching this entry's heading).
+- what: The engine does not bind a walk to the phase that released it. An accepted but stalled before walk can resume inside the send window and authorize the first dispatch with no admitted issue unit, passed before verdict or issue marker; a delayed issue walk can charge after the caller has held. The accepted mitigation, for fixture-only R0, is that the operator stops the bound engine by hand on any unconfirmed before or issue walk; this is best-effort, with no hard bound that the engine exits in time. The root fix is receiver-side: bind before's non-dispatch permission and issue's release validity at the engine's authorization decision, and define how expiry or revocation is ordered against durable authorization. It needs a rebuild. **Required before the attended send** (real provider). The 2026-12-04 Overwatch decision moved the rebuild before the send. File: not recorded. Owner lane: not recorded. Owning task: not recorded in the source (the `phase 2` owner field is only the register's required container, matching this entry's heading).
 - found by: Astra, the 2026-11-30 final R0 harm read and the delayed-walk design read.
 - accepted by: the operator, 2026-11-30 ("Accept for R0, fix before send"), for fixture-only R0 only.
 - removal: the receiver-side binding and its ordering definition are built, reviewed and shown against both delayed cases at the authorization boundary, before the attended send.
+- update (2026-12-05): Code complete in #219 and the operator caller in rb2. The Router-boundary checks passed. Native closure is pending an in-time qualified T10 walk and row-35 settlement on the rebuilt engine.
 
 ## Owned obligations
 
@@ -823,6 +824,7 @@ Before this entry, the operator had accepted no mitigation. The record: the two 
 - what: The 2026-11-22 delegated ruling allows production to grow to 18,100 for the rejection-experiment lane only (the 18,000 trigger stays in force elsewhere) on the condition that a fresh Gate S deletion pass finishes before the R2 live record is published. The pass does not block R0, R1 or the attended send. If production is at or over 18,000 after it, the live start waits for Trevor, and the allowance ends at the live start. On 2026-11-23 the manifest-claim requirement was added to this pass: every pre-record manifest since T9 claimed `qualification_state: qualified` before any witness (capture-only; the T9 record, the d66fa79 acceptance and the S9 prep report are corrected by #214's pre-record capture path). File: not recorded. Owner lane: not recorded. Owning task: not recorded in the source (the `phase 2` owner field is only the register's required container, matching this entry's heading).
 - source: rulings log 2026-11-22T23:06Z (the delegated Overwatch rulings, item 6) and 2026-11-23T23:16Z (records owed, the deletion pass).
 - removal: a fresh Gate S deletion pass has finished and its result is recorded before the R2 live record is published; the manifest-claim requirement is covered by it.
+- update (2026-12-04): Deletion pass complete in #218 (−294 production lines). Reconciliation and view code are deferred to the 2g export assembler. The manifest-claim change is deferred to apparatus retirement after DEBT-004 acceptance.
 
 ### DEBT-081 - R2 remediation evidence has no invocation-free staging path (Phase 2)
 - kind: obligation
@@ -831,6 +833,7 @@ Before this entry, the operator had accepted no mitigation. The record: the two 
 - what: Astra's 2026-11-22 read found that neither revision of the real-route plan has a path to stage and register remediation artifacts for a topic outside an invocation; the database requires a recording invocation from the rejection's topic. Astra recorded this as an R2 remediation-staging blocker. The smallest addition it proposed (a proposed implementation, not a decision) is a local evidence invocation through the existing supervisor and Router, about +55 to +90 production lines, over P2's +40 condition, so P2 is sized under the normal rule (Astra and Fable, under 300). Real-origin validation needs tightening, and the global capability hold needs separate clearance before topic completion. R2-only; sequenced after the immediate path (R0, R1, the attended send). File: not recorded. Owner lane: not recorded. Owning task: not recorded in the source (the `phase 2` owner field is only the register's required container, matching this entry's heading).
 - source: rulings log 2026-11-22T23:13Z (R2 remediation staging read).
 - removal: not recorded.
+- update (2026-12-04): Moved to R2 for provenance-model redesign after Astra escalated the false-discovery accounting risk. Default option (1) is a typed local evidence-recording purpose with its own admission and retry identity, outside the scientific pass inventory.
 
 ### DEBT-082 - S2 test independence: recorded families beyond the W5 batch (Phase 2)
 - kind: obligation
@@ -850,11 +853,12 @@ Before this entry, the operator had accepted no mitigation. The record: the two 
 
 ### DEBT-085 - descriptor-based reads in the operator step's context and source check (Phase 2)
 - kind: obligation
-- status: open
+- status: closed
 - owner: phase 2
 - what: The private operator set's step context reopens the window by pathname, and its source check reopens the source files and the prep index by pathname, before the pin check refuses. A link already substituted inside the private directories could make a host-readable secret's bytes be read (never printed). Use the already admitted bytes, read through held descriptors, and exclude protected identities before any host-owned operand is opened. The orchestrator accepted this as a pre-existing set property shared by every queued unit (24 h veto) and said to fold it into the rebuild. File: not recorded. Owner lane: not recorded. Owning task: not recorded in the source (the `phase 2` owner field is only the register's required container, matching this entry's heading).
 - source: Astra's 2026-11-30 attestation v2 re-check and the orchestrator's decision of the same day.
 - removal: descriptor-based reads cover the context and the source check, with a substituted-link case refused before any content read; folded into the rebuild.
+- closed by: rb2 (2026-12-04), which applied the descriptor-read changes after independent verification.
 
 ### DEBT-086 - fresh-station layout and a host-access preflight for host-side Compose (Phase 2)
 - kind: obligation
@@ -871,3 +875,4 @@ Before this entry, the operator had accepted no mitigation. The record: the two 
 - what: The R0 release writer, wrapper, runbook, schedule, templates and station scripts, and the per-unit admission guard with its tests, serve only the fixture rehearsal: the real route has no fixture and no 1,800 s clock. Gate S measured the tooling at about 1,900 lines before the cut (active footprint after it: 498) and the guard at 37 acting and 213 test lines before the later test rounds. File: not recorded. Owner lane: not recorded. Owning task: not recorded in the source (the `phase 2` owner field is only the register's required container, matching this entry's heading).
 - source: the 2026-11-30 R0-chain Gate S, 'Later' items.
 - removal: after R0 passes, the R0-only tooling is retired, and the admission guard is retired with the fixture route.
+- update (2026-12-04): rb2 retired the R0-only set code and refuses the retired admission row. The broader entry also tracks retirement of the supporting tooling.

@@ -396,3 +396,12 @@ Dates are as in REVIEW-LOG, which holds the context and the reviews.
 - **2026-11-30, amendment to conditional admission:** allowances are measured time plus a margin (prepare about 600 s, before about 180 s) while issue keeps its full 930 s; replay and its verdict come off the fixture clock but still need the accepted issue verdict, the authenticated end and the signed launch expiry. An Astra check of the replay failed-step path was required before launch.
 - **2026-11-30, delayed-walk residual:** accepted for fixture-only R0 (a stalled but accepted before or issue walk may later authorize the first dispatch or charge). The operator stops the bound engine by hand on any unconfirmed before or issue walk. The receiver-side fix is **required before the attended send** (DEBT-084). Where the rebuild sits for it is decided at that gate.
 - **2026-11-30, fewer and non-blocking questions** (two corrections; the standing text is in the orchestrator rules file): ask only for real-provider, money, auth or model changes, secrets and custody, first-time live-system changes and charter phase gates (live-system here means the live gen-1 system); do not block on a question; decide and log other items, with the reason and a 24-hour veto; dispatch independent work first.
+
+## R1 and W5 rulings (2026-12-03..05)
+
+- **2026-12-03, conditional R1 approval:** Trevor approved the phase, engine-slot handoff and scoped provider-free custody copy conditional on Astra READY. The approval became effective for store A on 12-04.
+- **2026-12-04, custody attestation:** Trevor attested that the R1 copy source held no provider credentials.
+- **2026-12-04, station runs:** Trevor's “you run it” delegated the R1-A station steps to the orchestrator.
+- **2026-12-05, W5 load gate:** Trevor raised the launch threshold to five-minute load average below 4 for W5 only.
+- **2026-12-05, leaked-process cleanup:** Trevor approved cleanup of the leaked helpers and retry after 09:00 UTC.
+- **2026-12-05, W5 attendance:** Trevor confirmed he was present. W5 required his presence at launch and availability through restoration.
