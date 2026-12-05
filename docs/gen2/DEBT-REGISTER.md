@@ -819,12 +819,12 @@ Before this entry, the operator had accepted no mitigation. The record: the two 
 
 ### DEBT-080 - Gate S deletion pass before the R2 live record, including the manifest-claim requirement (Phase 2)
 - kind: obligation
-- status: open
+- status: closed
 - owner: phase 2
 - what: The 2026-11-22 delegated ruling allows production to grow to 18,100 for the rejection-experiment lane only (the 18,000 trigger stays in force elsewhere) on the condition that a fresh Gate S deletion pass finishes before the R2 live record is published. The pass does not block R0, R1 or the attended send. If production is at or over 18,000 after it, the live start waits for Trevor, and the allowance ends at the live start. On 2026-11-23 the manifest-claim requirement was added to this pass: every pre-record manifest since T9 claimed `qualification_state: qualified` before any witness (capture-only; the T9 record, the d66fa79 acceptance and the S9 prep report are corrected by #214's pre-record capture path). File: not recorded. Owner lane: not recorded. Owning task: not recorded in the source (the `phase 2` owner field is only the register's required container, matching this entry's heading).
 - source: rulings log 2026-11-22T23:06Z (the delegated Overwatch rulings, item 6) and 2026-11-23T23:16Z (records owed, the deletion pass).
 - removal: a fresh Gate S deletion pass has finished and its result is recorded before the R2 live record is published; the manifest-claim requirement is covered by it.
-- update (2026-12-04): Deletion pass complete in #218 (−294 production lines). Reconciliation and view code are deferred to the 2g export assembler. The manifest-claim change is deferred to apparatus retirement after DEBT-004 acceptance.
+- closed by: 2026-12-04 deletion pass in #218 (−294 production lines). Reconciliation and view code are deferred to the 2g export assembler. The December 4 decision accepts assigning the manifest-claim change to apparatus retirement after DEBT-004 acceptance as satisfying the pass.
 
 ### DEBT-081 - R2 remediation evidence has no invocation-free staging path (Phase 2)
 - kind: obligation
