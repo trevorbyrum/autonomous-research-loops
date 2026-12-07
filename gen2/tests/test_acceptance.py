@@ -55,7 +55,7 @@ class AcceptanceSelectionTest(unittest.TestCase):
     def run_acceptance(self, *, base=None, coverage=None, mutation_exit=0, run_units=False):
         for name in ("mutation-base", "step-order"):
             (self.root / name).unlink(missing_ok=True)
-        skipped = ["gen2-sqlite", "gen2-sqlite-native", "gen2-boundaries", "gen2-complexity", "gen2-debt",
+        skipped = ["gen2-sqlite", "gen2-sqlite-native", "gen2-boundaries", "gen2-complexity",
                    "gen2-locators", "gen2-schemas", "gen2-ddl", "gen2-catalog-check", "gen2-size"] if run_units else ["gen2-check"]
         command = ["make", "--no-print-directory", *[arg for name in skipped for arg in ("-o", name)],
                    "gen2-campaign", f"PYTHON={sys.executable}"]

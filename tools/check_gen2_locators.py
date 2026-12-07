@@ -9,7 +9,7 @@ NAMES may not drift: a locator that names a file or a function that is not
 there fails.
 
 What counts as a locator, in the documents named below (default
-docs/gen2/INVARIANTS.md, docs/gen2/DEBT-REGISTER.md, the traceability mapping docs/gen2/traceability.toml,
+docs/gen2/INVARIANTS.md, the traceability mapping docs/gen2/traceability.toml,
 whose list elements are read as locators, and its rendered table TRACEABILITY.md), always inside inline
 backticks (fenced blocks are skipped). Every backticked span is classified by
 its SHAPE alone, never by whether what it names still exists (task
@@ -81,7 +81,7 @@ from collections import Counter
 from pathlib import Path
 
 EXIT_OK, EXIT_FAIL, EXIT_TOOL = 0, 1, 2
-DEFAULT_DOCS = ("docs/gen2/INVARIANTS.md", "docs/gen2/DEBT-REGISTER.md", "docs/gen2/traceability.toml", "docs/gen2/TRACEABILITY.md")
+DEFAULT_DOCS = ("docs/gen2/INVARIANTS.md", "docs/gen2/traceability.toml", "docs/gen2/TRACEABILITY.md")
 FILE_SUFFIXES = (".py", ".sql", ".json", ".toml", ".md", ".yaml", ".yml", ".sh", ".js", ".txt", ".csv", ".example")
 SURFACE = ("gen2/", "gateway/", "tools/")
 PACKAGES = ("gen2", "research_gateway")  # first-party packages: a dotted name that starts with one is a module path

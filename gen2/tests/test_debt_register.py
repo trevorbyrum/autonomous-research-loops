@@ -12,7 +12,7 @@ one).
 
 What this cannot show: that the register is complete, that a `closed by` is
 true, or that anyone sets a task to closed when it is accepted. The last is a
-process step, written where the status file lives and in BUILD-STATE.md.
+process step, written where the status file lives.
 """
 from __future__ import annotations
 
@@ -208,23 +208,6 @@ class ToolFailureTest(DebtTestCase):
         self.assertIn("cannot be read", self.run_check(entry(), "{not json", expect=2).stderr)
         self.assertIn("must hold the objects `phases` and `tasks`", self.run_check(entry(), json.dumps({"phases": {}}), expect=2).stderr)
 
-
-class RealRegisterTest(unittest.TestCase):
-    """The register in this repository carries each ruling task 2q-a was told to keep, with its owner."""
-
-    def test_closing_phase_3_or_phase_4_with_the_two_new_entries_open_fails_naming_them(self) -> None:
-        """The entries are armed: Astra's phase-close probe on the real register, now with DEBT-014 and DEBT-015 among the blockers."""
-        files = {p: (fx.REPO / p).read_text(encoding="utf-8") for p in (REGISTER, "docs/gen2/phase-status.json")}
-        for phase, ident in (("3", "DEBT-015"), ("4", "DEBT-014")):
-            with self.subTest(phase=phase):
-                repo = fx.Repo(files)
-                self.addCleanup(repo.close)
-                status = json.loads(files["docs/gen2/phase-status.json"])
-                status["phases"][phase] = "closed"
-                repo.write({"docs/gen2/phase-status.json": json.dumps(status)})
-                done = repo.run(tool=fx.DEBT_TOOL)
-                self.assertEqual(done.returncode, 1)
-                self.assertIn(f"DEBT OWNED BY A CLOSED PHASE OR TASK IS STILL OPEN: {ident} (phase {phase} is closed)", done.stderr)
 
 if __name__ == "__main__":
     unittest.main()

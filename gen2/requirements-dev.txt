@@ -12,8 +12,8 @@
 # package only where it declares one (today rfc8785, to module core, from
 # gen2/requirements.txt) and grants none of these anywhere.
 #
-# Refactoring and verification trial (task 2q-r1; docs/gen2/research/
-# refactor-verification-20261008.md), operator-authorised 2026-10-08, dev-only
+# Refactoring and verification trial (task 2q-r1; the 2026-10-08
+# research note, in the private records), operator-authorised 2026-10-08, dev-only
 # like the above: no production module imports any of them.
 #   rope          — the refactoring engine (extract-method and friends) that
 #                   performs a mechanical refactor instead of a hand edit;

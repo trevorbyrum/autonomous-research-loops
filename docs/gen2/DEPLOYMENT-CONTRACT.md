@@ -322,7 +322,7 @@ engine and exporter: the gen-2 secrets backend, built to §3.3. Each becomes
 admissible only once it passes every test below with the vault backend selected.
 
 **Owner.** The gateway repair work in the adjudicated phase plan
-(`docs/gen2/BUILD-STATE.md`, "Phase plan"). This belongs to Phase 2's "gateway
+(BUILD-STATE "Phase plan", kept in the private records). This belongs to Phase 2's "gateway
 observations repair", because the read outcome decides what a lane reports; any
 part that touches the gateway's budget or shutdown paths falls to Phase 3's
 "gateway budget/shutdown repairs". This contract names the requirement and

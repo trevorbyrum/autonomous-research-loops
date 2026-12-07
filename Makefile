@@ -25,9 +25,9 @@ GEN2_TEST_WORKERS ?= 8
 GEN2_CC_MAX_FUNCTION = 48
 GEN2_CC_MAX_AVERAGE = 10
 
-.PHONY: gen2-check gen2-accept gen2-campaign gen2-venv gen2-sqlite gen2-sqlite-native gen2-boundaries gen2-complexity gen2-debt gen2-locators gen2-traceability gen2-schemas gen2-ddl gen2-catalog gen2-catalog-check gen2-test gen2-mutation gen2-mutation-report gen2-size gen2-linecount gen2-gateway
+.PHONY: gen2-check gen2-accept gen2-campaign gen2-venv gen2-sqlite gen2-sqlite-native gen2-boundaries gen2-complexity gen2-locators gen2-traceability gen2-schemas gen2-ddl gen2-catalog gen2-catalog-check gen2-test gen2-mutation gen2-mutation-report gen2-size gen2-linecount gen2-gateway
 
-gen2-check: gen2-sqlite gen2-sqlite-native gen2-boundaries gen2-complexity gen2-debt gen2-locators gen2-schemas gen2-ddl gen2-catalog-check gen2-test gen2-size
+gen2-check: gen2-sqlite gen2-sqlite-native gen2-boundaries gen2-complexity gen2-locators gen2-schemas gen2-ddl gen2-catalog-check gen2-test gen2-size
 	@echo "gen2-check: all checks passed"
 
 # Acceptance is the full checks. Mutation runs weekly, report-only, via gen2-campaign.
@@ -47,7 +47,7 @@ gen2-campaign: gen2-check
 .PHONY: gen2-push gen2-ci gen2-ci-default gen2-ci-unit gen2-ci-mutation gen2-ci-gateway-no-db gen2-ci-gateway-db
 # T0 is deliberately separate from full acceptance. No acceptance verdict is
 # inferred from this target. Full acceptance uses gen2-accept.
-gen2-push: gen2-sqlite gen2-boundaries gen2-size gen2-schemas gen2-ddl gen2-catalog-check gen2-complexity gen2-debt gen2-locators
+gen2-push: gen2-sqlite gen2-boundaries gen2-size gen2-schemas gen2-ddl gen2-catalog-check gen2-complexity gen2-locators
 
 gen2-ci: gen2-venv
 	$(PYTHON) tools/gen2_ci.py --mode $(GEN2_CI_MODE) --shard $(GEN2_CI_SHARD)
@@ -103,15 +103,8 @@ gen2-boundaries: gen2-venv
 gen2-complexity: gen2-venv
 	$(PYTHON) tools/check_gen2_complexity.py --max-function $(GEN2_CC_MAX_FUNCTION) --max-average $(GEN2_CC_MAX_AVERAGE)
 
-# The debt register's phase-close check (charter "Root-cause fixes, not patches";
-# task 2q-a; tools/check_gen2_debt.py): docs/gen2/DEBT-REGISTER.md against
-# docs/gen2/phase-status.json. Fails when a closed task or phase still owns an open
-# entry. A task or phase is set to closed in the status file when it is accepted.
-gen2-debt: gen2-venv
-	$(PYTHON) tools/check_gen2_debt.py
-
 # Every file and function locator in backticks in docs/gen2/INVARIANTS.md and
-# DEBT-REGISTER.md must exist (task 2q-a; tools/check_gen2_locators.py): line numbers
+# the traceability documents must exist (task 2q-a; tools/check_gen2_locators.py): line numbers
 # may drift, names may not.
 gen2-locators: gen2-venv
 	$(PYTHON) tools/check_gen2_locators.py
@@ -159,10 +152,10 @@ gen2-mutation-report: gen2-venv
 # Size rules (charter "Size rules"; task 2r): fails on a hand-written gen-2
 # file over 1,500 lines (generated files are exempt only by the reasoned list
 # in tools/gen2_linecount.py) and when production reaches the 18,000-line
-# growth-review trigger, and when net growth since `last_gate_s_sha` in
-# docs/gen2/phase-status.json passes 2,000 lines (Overwatch trigger 2).
+# growth-review trigger. The 2,000-line Overwatch growth trigger needs the private
+# phase status, so the orchestrator runs it (`--since-status`), not this target.
 gen2-size: gen2-venv
-	$(PYTHON) tools/gen2_linecount.py --check --since-status docs/gen2/phase-status.json
+	$(PYTHON) tools/gen2_linecount.py --check
 
 # Full report, including the like-for-like gen-1 recount.
 gen2-linecount: gen2-venv

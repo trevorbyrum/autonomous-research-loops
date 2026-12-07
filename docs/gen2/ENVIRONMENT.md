@@ -35,7 +35,7 @@ The reference pin does not establish portability. The gateway client's project-o
 
 ## Refactoring and verification tools (task 2q-r1; dev-only, operator-authorised 2026-10-08)
 
-The trial in `docs/gen2/research/refactor-verification-trial-20261008.md` adds established tools in place of per-refactor proof tools. None of them is imported by a production module, the boundary graph grants them to no module, and the locator gate stays stdlib-only.
+The 2026-10-08 refactor-verification trial (kept in the private records) adds established tools in place of per-refactor proof tools. None of them is imported by a production module, the boundary graph grants them to no module, and the locator gate stays stdlib-only.
 
 | Tool | Purpose | Notes |
 |---|---|---|
