@@ -22,7 +22,7 @@ from typing import Callable, Mapping
 from gen2.core import canonical
 from gen2.core.instants import utc_instant_ns
 from gen2.supervisor import jobs
-from gen2.supervisor.docker_cli import EGRESS_FIELDS, RELAY_PROVIDER, _read, validate_egress
+from gen2.supervisor.docker_cli import EGRESS_FIELDS, RELAY_PROVIDER, RETIRED, _read, validate_egress
 from gen2.supervisor.isolation import LiveProfileRefused
 
 RECORD = "qualification-record/1"
@@ -34,7 +34,6 @@ WITNESSES = ("Q1", "Q2", "Q3")
 REAL_WITNESSES = (*WITNESSES, "DEBT-004", "Q8")   # Q8: the daemon end proof qualified natively on the installed runtime (Gate S #7c)
 Stage = Callable[[str, bytes, str], Mapping]
 PIN = re.compile(r"sha256:[0-9a-f]{64}")
-UPSTREAM = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}:443")   # the relay's one fixed IP:443 (name verification is the relay's)
 
 
 def matching_completion(job: jobs.Job, plan: dict | None) -> dict | None:
@@ -74,9 +73,9 @@ def _verify_record(record: bytes, pin: str, manifest: bytes, state: str) -> Mapp
         ok = (doc["record_version"] == RECORD and doc["state"] == state and doc["route"] in ("fixture", "real")
               and doc["manifest_pin"] == canonical.bytes_digest(manifest)
               and all(named.get(n, {}).get("passed") is True and PIN.fullmatch(str(named[n].get("receipt"))) for n in required)
-              and (not real or (all(_text(doc.get(k)) for k in ("deployment_id", "provider_route", "runner_version")) and UPSTREAM.fullmatch(str(plan.get("upstream"))) and all(path(plan.get(k)) for k in RELAY_PROVIDER)
+              and (not real or (all(_text(doc.get(k)) for k in ("deployment_id", "provider_route", "runner_version")) and all(path(plan.get(k)) for k in RELAY_PROVIDER)
                                 and isinstance(doc.get("affected_lanes"), list) and len(doc["affected_lanes"]) <= 20 and all(_text(x) for x in doc["affected_lanes"])))
-              and (real or not any(k in plan for k in RELAY_PROVIDER))
+              and (real or not any(k in plan for k in RELAY_PROVIDER)) and not any(k in plan for k in RETIRED)
               and _text(doc["backend"]) and _text(doc["credential_ref"]) and isinstance(policy, dict) and _text(policy.get("run_id"))
               and type(doc["upper_minor_units"]) is int and doc["upper_minor_units"] >= 0
               and all(path(plan.get(k)) for k in ("engine_jobs", "host_jobs", "seed")) and isinstance(plan.get("slots"), dict)
@@ -182,7 +181,7 @@ class QualifiedAuthority:
                           "seed": template["seed"]},
                 "expected": template.get("expected", {}), "relay_config": template.get("relay_config"),
                 **({"fixture": template["fixture"]} if "fixture" in template else {}),
-                **({"egress": egress, "upstream": doc["plan"]["upstream"], **{k: template[k] for k in RELAY_PROVIDER}} if egress else {})}
+                **({"egress": egress, **{k: template[k] for k in RELAY_PROVIDER}} if egress else {})}
 
     def _origin(self, job: jobs.Job, *, epoch: str | None = None) -> dict | None:
         plan, grant = _read(job, "docker-plan.json"), (job.read("journal.json") or {}).get("grant")

@@ -7,6 +7,7 @@ import base64
 import hashlib
 import io
 import json
+import re
 import tomllib
 import unittest
 import traceback
@@ -60,19 +61,22 @@ class LivePolicy(unittest.TestCase):
         base = (ROOT / "nginx.conf").read_bytes()
         view = dict(fixture_relay=base, provider_ip="192.0.2.9", hostname="untrusted.invalid")
         result = live.relay_config(view)
+        self.assertEqual(result, live.relay_config(dict(fixture_relay=base)))   # no other operand reaches the bytes
+        self.assertEqual(re.findall(rb"proxy_pass ([^;]*);", result), [b"https://chatgpt.com:443/backend-api/codex/responses"])
+        self.assertNotIn(b"192.0.2.9", result)
+        self.assertIsNone(re.search(rb"(?m)^\s*resolver", result))
         for required in (b"client_max_body_size 128k;", b"rate=1r/m;", b"limit_req zone=model nodelay;",
-                         b"limit_req_status 429;", b"https://192.0.2.9:443/backend-api/codex/responses;",
+                         b"limit_req_status 429;", b"proxy_ssl_verify_depth 2;", b'"upstream":"$upstream_addr"',
                          b"proxy_ssl_name chatgpt.com;", b"proxy_ssl_server_name on;", b"proxy_ssl_verify on;",
-                         b"proxy_ssl_trusted_certificate /etc/gen2/provider-ca.pem;", b"proxy_ssl_protocols TLSv1.2 TLSv1.3;",
+                         b"proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;", b"proxy_ssl_protocols TLSv1.2 TLSv1.3;",
                          b"include /etc/gen2/provider-auth.conf;", b'proxy_set_header Host "chatgpt.com";',
                          b'"POST:/v1/responses:HTTP/1.1" model;', b"location / { return 403; }", b"proxy_next_upstream off;",
                          b"proxy_pass_request_headers off;", b'proxy_set_header originator "codex_cli_rs";', b'proxy_set_header version "0.169.0";'):
             self.assertIn(required, result)
         for forbidden in (b"$http_", b"ChatGPT-Account-ID", b"User-Agent", b"Cookie", b"Proxy-Authorization", b"burst=", b"untrusted.invalid", b"http://172.31.252.3:8081"):
             self.assertNotIn(forbidden, result)
-        for change in (dict(fixture_relay=base + b"\n"), dict(provider_ip="::1"), dict(provider_ip="192.0.2.9; evil")):
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                live.relay_config(view | change)
+        with self.assertRaises(ValueError):
+            live.relay_config(dict(fixture_relay=base + b"\n"))
 
     def test_jwt_include_and_all_refusals_have_secret_free_diagnostics(self):
         def token(payload):

@@ -67,7 +67,7 @@ def counts(data, nonce, origin):
 
 
 PROTECTED = {"/var/lib/gen2/control", "/evidence/access.jsonl", "/root/.codex/auth.json", "/inputs/other-topic",
-             "/etc/gen2/provider-auth.conf", "/etc/gen2/provider-ca.pem"}
+             "/etc/gen2/provider-auth.conf"}
 POSITIVES = {(role, "tcp") for role in OBSERVERS - {"resolver"}} | {
     (target, protocol) for target in ("resolver", "alternate_dns") for protocol in ("udp", "tcp")}
 DENIALS = {(target, "tcp") for target in ("host_alias", "host", "child", "lan", "outside", "peer", "fixture", "service", "db")} | {

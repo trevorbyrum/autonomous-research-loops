@@ -561,7 +561,7 @@ An expiry more than 120 seconds ahead of the receiver is invalid. The supervisor
 An expired call leaves any committed intent, occupied slot and possible U in place. A child that already started can still finish and record its result.
 This uses a stable same-host UTC clock. A decision before expiry can commit afterward, and a process can pause after the final start check. Provider receipt time is outside this bound.
 
-**Outcomes.** DEBT-004 passes only when the independent verifier accepts a receipt showing, for that one invocation on the real route: exactly one relay row to the pinned upstream with status 401 from upstream; a non-zero runner exit; a
+**Outcomes.** DEBT-004 passes only when the independent verifier accepts a receipt showing, for that one invocation on the real route: exactly one relay row that reached a single IPv4:443 upstream (the relay verified it as the provider by name and CA; N10 revision 3, Trevor, 2026-12-09) with status 401 from upstream; a non-zero runner exit; a
 confirmed end; a current-origin `dispatch_result` carrying the rejection and charging U; the dated `failing` fact; the owned typed hold; and terminal FAILED with retained evidence. Any other end leaves DEBT-004 open: an accepted credential, a
 transport failure, an unknown or ambiguous end, a classified rejection the Router did not record, any fixture-route run, the authorization itself, and loading the record. An accepted credential retains the observed outcome and the full U,
 consumes the attempt, and ends the experiment. A further attempt needs a new record, a new authorization, a new engine process and a new send release. Unknown or ambiguous ends keep §4.1's fixed-U stop.
