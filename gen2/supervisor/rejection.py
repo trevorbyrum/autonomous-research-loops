@@ -12,6 +12,7 @@ Interface for the fixture (T6): `fixture.json` is
 `credential` "rejected" or "accepted"; it holds no key.
 """
 import json
+import re
 
 from gen2.supervisor.isolation import LiveProfileRefused
 
@@ -20,6 +21,7 @@ LOG_KEYS = ("v", "id", "src", "port", "conn", "ordinal", "listener", "server_por
 MODEL_ROW = {"v": 3, "src": "172.31.254.3", "ordinal": "1", "listener": "model", "server_port": "8080",
              "method": "POST", "route": "model", "upstream": "172.31.252.3:8081", "complete": "OK"}
 TRANSPORT = frozenset({"429", "502", "503", "504"})
+REACHED = re.compile(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}:443")   # a real row's upstream: the one address contacted (name verification is the relay's)
 
 
 class Unknown(Exception):
@@ -74,19 +76,19 @@ def _fixture(data, row, model):
     return sent[0] == {"id": row["id"], "route": "/v1/responses", "model": model, "credential": "rejected"}
 
 
-def classify(access, fixture, exit_code, *, model, route="fixture", upstream=None):
+def classify(access, fixture, exit_code, *, model, route="fixture"):
     """Return {"disposition", "reason"} from the log, the fixture record and the runner's exit code; CLI events are never read. A fixture route's single row is checked against the
-    fixture's own upstream and the fixture's request record; a real route's against the PLAN's upstream and with NO fixture (a fixture label can
+    fixture's own upstream and the fixture's request record; a real route's must have reached exactly one IPv4:443, with NO fixture (a fixture label can
     never stand for real provenance: the real route's attestation is deployment provenance, not a file the job can write)."""
     try:
-        if (route == "real") != (fixture is None) or route not in ("fixture", "real") or (route == "real" and not upstream):
+        if (route == "real") != (fixture is None) or route not in ("fixture", "real"):
             raise Unknown("route_evidence")
         rows = _rows(access)
         if len(rows) != 1:
             raise Unknown("access_missing" if not rows else "access_extra_request")
         row = rows[0]
-        wanted = {**MODEL_ROW, **({"upstream": upstream} if route == "real" else {})}
-        if any(row[key] != value for key, value in wanted.items()):
+        wanted = {**MODEL_ROW, **({"upstream": row["upstream"]} if route == "real" else {})}
+        if any(row[key] != value for key, value in wanted.items()) or (route == "real" and not REACHED.fullmatch(row["upstream"])):
             raise Unknown("access_tuple")
         if type(exit_code) is not int or exit_code == 0:
             raise Unknown("runner_not_failed")

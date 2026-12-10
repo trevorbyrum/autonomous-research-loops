@@ -19,8 +19,7 @@ def root(name):
 
 
 def provider_files():
-    return {"provider_auth": str(root("GEN2_CONFIG_ROOT") / "provider-auth.conf"),
-            "provider_ca": str(root("GEN2_CONFIG_ROOT") / "provider-ca.pem")}
+    return {"provider_auth": str(root("GEN2_CONFIG_ROOT") / "provider-auth.conf")}
 
 
 def _check_experiment(view, record_pin):
@@ -50,7 +49,8 @@ def _check_experiment(view, record_pin):
 def pack(view):
     """Hash only carried bytes; refuse stale manifest, receipt or authorization pins."""
     record = view["record"]
-    if record["route"] == "real" and any(record["plan"].get(key) != path for key, path in provider_files().items()):
+    if record["route"] == "real" and ({"upstream", "provider_ca"} & record["plan"].keys()
+                                      or any(record["plan"].get(key) != path for key, path in provider_files().items())):
         raise ValueError("provider file operand")
     if canonical.bytes_digest(view["manifest"]) != record["manifest_pin"]:
         raise ValueError("stale manifest operand")

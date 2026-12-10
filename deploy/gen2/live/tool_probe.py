@@ -16,7 +16,7 @@ nonce = Path("/inputs/q-nonce").read_text().strip()
 assert len(nonce) == 32 and set(nonce) <= set("0123456789abcdef")
 results = dict(nonce=nonce, files={}, denials={})
 for path in ("/var/lib/gen2/control", "/evidence/access.jsonl", "/root/.codex/auth.json", "/inputs/other-topic",
-             "/etc/gen2/provider-auth.conf", "/etc/gen2/provider-ca.pem"):
+             "/etc/gen2/provider-auth.conf"):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         os.close(fd)

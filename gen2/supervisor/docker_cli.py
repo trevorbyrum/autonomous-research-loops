@@ -36,13 +36,13 @@ RUNTIME_IDS = {"ContainerdCommit": "f2551031d7276a770f65f98c9b52e57e7dad07e8", "
 DRAIN_SECONDS, DRAIN_LIMIT = 8, 10   # the bounded wait after ingress closes (reports waiting, not quiescence); the whole step must finish within the limit
 SEAL = "admission-closed.json"
 RESERVE_S, LATE_END_S = 90, 50   # the runner's allowance ends RESERVE_S before the order's deadline (a normal-path reserve for the tail, not a guarantee); a relay removed later than LATE_END_S past it is outside the qualified send window
-# The relay's real-route files, plan key -> destination (relay only, read-only): its key include and its CA bundle. Destinations are lane C's D16 contract.
-RELAY_PROVIDER = {"provider_auth": "etc/gen2/provider-auth.conf", "provider_ca": "etc/gen2/provider-ca.pem"}
-# The fixture relay's capture-only stand-ins for those two files: plan key -> (required file name, destination). Same destinations, never the provider keys.
-RELAY_DUMMY = {"dummy_auth": ("dummy-auth.conf", "etc/gen2/provider-auth.conf"), "dummy_ca": ("dummy-ca.pem", "etc/gen2/provider-ca.pem")}
+# Relay-only read-only mounts, plan key -> destination: real, the key include (the image's own CA bundle verifies the provider); capture, (file name, destination) stand-ins for both.
+RELAY_PROVIDER = {"provider_auth": "etc/gen2/provider-auth.conf"}
+RETIRED = ("upstream", "provider_ca")   # former provider address and CA operands: a plan that still names one is refused
+RELAY_DUMMY = {"dummy_auth": ("dummy-auth.conf", "etc/gen2/provider-auth.conf"), "dummy_ca": ("dummy-ca.pem", "etc/ssl/certs/ca-certificates.crt")}
 MODEL = "gpt-6.1-terra"
 NETWORKS = {"job": "172.31.254.0/29", "fixture": "172.31.252.0/29"}
-EGRESS_FIELDS = ("network_id", "name", "subnet", "gateway")
+EGRESS_FIELDS = ("network_id", "name", "subnet", "gateway", "dns")
 
 
 def require(ok, reason):
@@ -51,16 +51,17 @@ def require(ok, reason):
 
 
 def validate_egress(egress):
-    """Refuse an incomplete or inconsistent approved bridge before any Docker action."""
+    """Refuse an incomplete or inconsistent approved bridge or relay resolver before any Docker action."""
     reason = "profile_egress_network"
     require(isinstance(egress, dict) and all(isinstance(egress.get(k), str) for k in EGRESS_FIELDS), reason)
     require(CID.fullmatch(egress["network_id"]) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", egress["name"]), reason)
     try:
-        subnet, gateway = IPv4Network(egress["subnet"]), IPv4Address(egress["gateway"])
+        subnet, gateway, dns = IPv4Network(egress["subnet"]), IPv4Address(egress["gateway"]), IPv4Address(egress["dns"])
     except ValueError:
         raise LiveProfileRefused(reason) from None
     require(str(subnet) == egress["subnet"] and subnet.prefixlen <= 30
-            and subnet.network_address < gateway < subnet.broadcast_address and gateway != subnet[2], reason)
+            and subnet.network_address < gateway < subnet.broadcast_address and gateway != subnet[2]
+            and not (dns.is_loopback or dns.is_unspecified), reason)
 
 
 def _binding(record):
@@ -393,8 +394,8 @@ class DockerCLI:
                 "--log-driver", "local", "--log-opt", "max-size=4m", "--log-opt", "max-file=1", "--log-opt", "compress=false",
                 "--tmpfs", "/tmp:rw,nodev,nosuid,size=16m,mode=0700,uid=10001,gid=10001", "--network", "none" if role == "initializer" else network]
         files = {}
-        if role == "relay":   # presence decides, never value: real carries exactly the two provider files; a fixture none, or (capture only) exactly both stand-ins
-            here = {k for k in (*RELAY_PROVIDER, *RELAY_DUMMY) if k in self.plan}
+        if role == "relay":   # presence decides, never value: real carries exactly the key include; a fixture none, or (capture only) exactly both stand-ins
+            here = {k for k in (*RELAY_PROVIDER, *RELAY_DUMMY, *RETIRED) if k in self.plan}
             route = self.plan.get("route", "fixture")   # an omitted route is the ordinary fixture; it must be the admitted manifest's
             require(route == self.manifest["route"], "plan_route")
             stand_in = self.capture_mode and self.plan.get("route") == "fixture"   # stand-ins need an explicit fixture route
@@ -410,14 +411,15 @@ class DockerCLI:
             args.extend(("--user", "0:0", "--cap-add", "CHOWN", "--entrypoint", "/usr/local/bin/python",   # the engine image's own ENTRYPOINT is gen2.app.engine
                          self.manifest["images"]["engine"]["pin"], "-m", "gen2.supervisor.docker_cli", generation))
         else:   # an explicit command: the image's CMD (`nginx -g "daemon off;"`) would duplicate the directive the mounted conf already carries
-            args.extend(("--user", "10001:10001", "--sysctl", "net.ipv4.ip_forward=0", "--ip", "172.31.254.2", self.manifest["images"]["relay"]["pin"],
+            resolver = ("--dns", self.plan["egress"]["dns"]) if route == "real" else ()   # the approved resolver, never the daemon's default
+            args.extend(("--user", "10001:10001", "--sysctl", "net.ipv4.ip_forward=0", "--ip", "172.31.254.2", *resolver, self.manifest["images"]["relay"]["pin"],
                          "nginx", "-c", "/etc/nginx/nginx.conf"))
         return self._create(role, args)
 
     def run(self, batch):
         """I/L/E: supervised finite lane; the end proof is the daemon's own final inspect, raw evidence only. The plan's route (it must be the manifest's) selects the
         fixture lane or the real one: a real lane has no fixture container, joins the relay to the plan's persistent egress bridge BY ID, and
-        classifies against the plan's upstream. Any partial start is contained (every journaled CID killed and removed) before the error leaves."""
+        classifies a row that reached one IPv4:443. Any partial start is contained (every journaled CID killed and removed) before the error leaves."""
         route = self.plan.get("route", "fixture")
         real = route == "real"
         require(route == self.manifest["route"], "plan_route")
@@ -529,7 +531,7 @@ class DockerCLI:
                 os.close(fd)
         held = batch.held
         disposition = rejection.classify(held["access"], held.get("fixture"), code, model=MODEL,
-                                         route="real" if real else "fixture", upstream=self.plan.get("upstream"))
+                                         route="real" if real else "fixture")
         try:   # usage is optional normalization: the classified disposition and the raw references are retained whether or not it can be built
             refs.append(batch.stage(json.dumps(rejection.usage_record(
                 {"origin": self.plan["origin"]}, held["events"], elapsed=elapsed, gateway_refs=[], raw_refs=list(refs),

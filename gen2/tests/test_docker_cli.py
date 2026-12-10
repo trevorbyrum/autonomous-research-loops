@@ -19,7 +19,7 @@ from gen2.supervisor.isolation import LiveProfileRefused
 from gen2.supervisor.spool import Spool, SpoolConflict
 
 CID, NET, GENERATION = "a" * 64, "b" * 64, "c" * 32
-EGRESS = {"name": "example-egress", "subnet": "192.0.2.0/29", "gateway": "192.0.2.1"}
+EGRESS = {"name": "example-egress", "subnet": "192.0.2.0/29", "gateway": "192.0.2.1", "dns": "198.51.100.53"}
 
 
 class DockerBoundary(unittest.TestCase):
@@ -482,7 +482,7 @@ class DockerBoundary(unittest.TestCase):
         self.cli.plan.update(generation=GENERATION, slots={"out": "/slots/out", "evidence": "/slots/evidence"}, relay_config="/reviewed/nginx.conf")
         self.job.write("network-job.json", {"Id": NET})
         record = {"Id": CID, "Image": "sha256:" + "d" * 64, "Config": {"Image": "sha256:" + CID}}
-        files = {"provider_auth": "/protected/provider-auth.conf", "provider_ca": "/protected/provider-ca.pem"}
+        files = {"provider_auth": "/protected/provider-auth.conf"}
 
         def argv(role, plan):
             self.cli.plan = {**self.cli.plan, **plan}
@@ -501,17 +501,19 @@ class DockerBoundary(unittest.TestCase):
         self.assertEqual(initializer[-3:], ("-m", "gen2.supervisor.docker_cli", GENERATION))
         fixture_relay = argv("relay", {"route": "fixture"})
         self.assertNotIn("provider", " ".join(fixture_relay))
+        self.assertNotIn("--dns", fixture_relay)
         self.cli.manifest = {**self.cli.manifest, "route": "real"}   # the plan's real route must be the admitted manifest's
-        real_relay = argv("relay", {"route": "real", **files})
-        for destination, source in (("etc/gen2/provider-auth.conf", files["provider_auth"]), ("etc/gen2/provider-ca.pem", files["provider_ca"])):
-            self.assertIn(f"type=bind,src={source},dst=/{destination},readonly", real_relay)
+        real_relay = argv("relay", {"route": "real", **files, "egress": {"dns": "198.51.100.53"}})
+        self.assertEqual([value for flag, value in zip(real_relay, real_relay[1:]) if flag == "--dns"], ["198.51.100.53"])   # the plan's operand, once
+        self.assertLess(real_relay.index("--dns"), real_relay.index("sha256:" + CID))
+        self.assertIn(f"type=bind,src={files['provider_auth']},dst=/etc/gen2/provider-auth.conf,readonly", real_relay)
         self.assertNotIn("provider", " ".join(argv("initializer", {"route": "real", **files})))      # only the relay sees them
-        for label, plan in (("real without them", {"route": "real"}), ("real with one", {"route": "real", "provider_auth": files["provider_auth"]})):
-            self.cli.plan = {**{k: v for k, v in self.cli.plan.items() if k not in files}, **plan}
+        for label, plan in (("real without it", {"route": "real"}), ("real with a CA file", {"route": "real", **files, "provider_ca": "/protected/provider-ca.pem"})):
+            self.cli.plan = {**{k: v for k, v in self.cli.plan.items() if k not in (*files, "provider_ca")}, **plan}
             with self.subTest(label):
                 self.refused(lambda: self.cli.create_auxiliary("relay", NET), "relay_provider_files")
         self.cli.manifest = {**self.cli.manifest, "route": "fixture"}                                  # a matched fixture manifest again
-        self.cli.plan = {**{k: v for k, v in self.cli.plan.items() if k not in files}, "route": "fixture", **files}
+        self.cli.plan = {**{k: v for k, v in self.cli.plan.items() if k not in (*files, "provider_ca")}, "route": "fixture", **files}
         self.refused(lambda: self.cli.create_auxiliary("relay", NET), "^relay_provider_files$")
 
     def test_capture_gate_admits_a_present_null_state_on_the_fixture_route_only_when_asked(self):
@@ -585,15 +587,16 @@ class DockerBoundary(unittest.TestCase):
 
     def test_the_capture_relay_alone_mounts_the_two_dummy_files_on_a_matched_fixture_route(self):
         dummies = {"dummy_auth": "/stage/relay/dummy-auth.conf", "dummy_ca": "/stage/relay/dummy-ca.pem"}
-        providers = {"provider_auth": "/protected/provider-auth.conf", "provider_ca": "/protected/provider-ca.pem"}
+        providers, ca = {"provider_auth": "/protected/provider-auth.conf"}, "/protected/provider-ca.pem"
         evidence, config = f"type=bind,src=/slots/evidence/{GENERATION},dst=/evidence", "type=bind,src=/reviewed/nginx.conf,dst=/etc/nginx/nginx.conf,readonly"
-        provider = lambda src, dst: f"type=bind,src={src},dst=/etc/gen2/provider-{dst},readonly"
+        auth = lambda src: f"type=bind,src={src},dst=/etc/gen2/provider-auth.conf,readonly"
+        bundle = f"type=bind,src={dummies['dummy_ca']},dst=/etc/ssl/certs/ca-certificates.crt,readonly"
         plain = [evidence, config]
         for label, cli, expected in (
-                ("capture with the pair", self.capture_backend(plan={"route": "fixture", **dummies}), [*plain, provider(dummies["dummy_auth"], "auth.conf"), provider(dummies["dummy_ca"], "ca.pem")]),
+                ("capture with the pair", self.capture_backend(plan={"route": "fixture", **dummies}), [*plain, auth(dummies["dummy_auth"]), bundle]),
                 ("capture without keys", self.capture_backend(plan={"route": "fixture"}), plain), ("capture, route omitted, no keys", self.capture_backend(), plain),
                 ("qualified fixture", self.capture_backend(capture=False, plan={"route": "fixture"}), plain),
-                ("matched real", self.capture_backend("real", False, {"route": "real", **providers}), [*plain, provider(providers["provider_auth"], "auth.conf"), provider(providers["provider_ca"], "ca.pem")])):
+                ("matched real", self.capture_backend("real", False, {"route": "real", "egress": {"dns": "198.51.100.53"}, **providers}), [*plain, auth(providers["provider_auth"])])):
             with self.subTest(label):
                 self.assertEqual(self.relay_mounts(cli), expected)
         self.assertEqual(self.relay_mounts(self.capture_backend(plan={"route": "fixture", **dummies}), "initializer"), ["type=bind,src=/slots/evidence,dst=/evidence", "type=bind,src=/slots/out,dst=/out"])
@@ -601,13 +604,15 @@ class DockerBoundary(unittest.TestCase):
                 ("dummies without the capture argument", "fixture", False, {"route": "fixture", **dummies}), ("dummies on an omitted route", "fixture", True, dummies),
                 ("one dummy", "fixture", True, {"route": "fixture", "dummy_auth": dummies["dummy_auth"]}),
                 ("swapped", "fixture", True, {"route": "fixture", "dummy_auth": dummies["dummy_ca"], "dummy_ca": dummies["dummy_auth"]}),
-                ("provider file names", "fixture", True, {"route": "fixture", "dummy_auth": providers["provider_auth"], "dummy_ca": providers["provider_ca"]}),
+                ("provider file names", "fixture", True, {"route": "fixture", "dummy_auth": providers["provider_auth"], "dummy_ca": ca}),
                 *((f"{k} {bad!r}", "fixture", True, {"route": "fixture", **dummies, "dummy_ca": bad}) for k, bad in (("null", None), ("empty", ""), ("relative", "relay/dummy-ca.pem"),
                   ("comma", "/s,x/dummy-ca.pem"), ("NUL", "/s\0x/dummy-ca.pem"))),
-                ("provider key beside the pair", "fixture", True, {"route": "fixture", **dummies, "provider_ca": providers["provider_ca"]}),
+                ("provider key beside the pair", "fixture", True, {"route": "fixture", **dummies, "provider_ca": ca}),
                 ("null provider key", "fixture", True, {"route": "fixture", "provider_auth": None}),
-                ("real with the pair", "real", False, {"route": "real", **providers, **dummies}), ("real with one file", "real", False, {"route": "real", "provider_auth": providers["provider_auth"]}),
-                ("real with a null file", "real", False, {"route": "real", **providers, "provider_ca": None}), ("real with a NUL file", "real", False, {"route": "real", **providers, "provider_ca": "/p\0q"}))]
+                ("real with the pair", "real", False, {"route": "real", **providers, **dummies}), ("real with a CA file", "real", False, {"route": "real", **providers, "provider_ca": ca}),
+                ("real with only a CA file", "real", False, {"route": "real", "provider_ca": ca}), ("real with a retired address", "real", False, {"route": "real", **providers, "upstream": "203.0.113.7:443"}),
+                ("real with the dummy CA", "real", False, {"route": "real", **providers, "dummy_ca": dummies["dummy_ca"]}),
+                ("real with a null file", "real", False, {"route": "real", "provider_auth": None}), ("real with a NUL file", "real", False, {"route": "real", "provider_auth": "/p\0q"}))]
         rows += [(*row, "plan_route") for row in (("real-marked plan with provider files on a capture fixture manifest", "fixture", True, {"route": "real", **providers}),
                                             ("the same on a qualified fixture manifest", "fixture", False, {"route": "real", **providers}),
                                             ("a fixture plan on a real manifest", "real", False, {"route": "fixture"}), ("an omitted route on a real manifest", "real", False, {}),
@@ -654,7 +659,7 @@ class DockerBoundary(unittest.TestCase):
                 self.assertEqual(len(relays), 1 if wanted else 0)
                 if wanted:
                     self.assertEqual(len([a for p, a in zip(relays[0], relays[0][1:]) if p == "--mount"]), wanted)
-                    self.assertIn(f"type=bind,src={dummies['dummy_ca']},dst=/etc/gen2/provider-ca.pem,readonly", relays[0])
+                    self.assertIn(f"type=bind,src={dummies['dummy_ca']},dst=/etc/ssl/certs/ca-certificates.crt,readonly", relays[0])
 
     def test_start_projection_private_pid_namespace_seal_and_capture_recovery_rows(self):
         """L/F1: expected settings, a pinned private PID namespace, the seal, and original start; mocked inspection, no daemon."""
@@ -835,7 +840,7 @@ class DockerBoundary(unittest.TestCase):
                 self.job.write("relay.json", record)
 
     def real_world(self):
-        """A real-route cli: manifest without the fixture role, the plan's route, approved egress bridge and upstream, output = judgment."""
+        """A real-route cli: manifest without the fixture role, the plan's route, approved egress bridge, output = judgment."""
         manifest = {**self.manifest, "route": "real", "images": {r: v for r, v in self.manifest["images"].items() if r != "fixture"},
                     "configurations": {r: v for r, v in self.manifest["configurations"].items() if r != "fixture"}}
         cli = d.DockerCLI(self.job, manifest, lambda pin: b"configuration", "reviewed-tree", execute=self.execute, now=lambda: 10, clock=lambda: 1000.0)
@@ -844,7 +849,7 @@ class DockerBoundary(unittest.TestCase):
             (Path(path) / GENERATION).mkdir(parents=True, exist_ok=True)
         egress = "9" * 64
         cli.plan.update(generation=GENERATION, slots=slots, binds={"out": str(Path(slots["out"]) / GENERATION)}, route="real", output="judgment",
-                        egress={"network_id": egress, **EGRESS}, upstream="203.0.113.7:443")
+                        egress={"network_id": egress, **EGRESS})
         self.job.write("identity.json", {"pid": os.getpid()})
         self.job.write("docker-plan.json", cli.plan)
         self.job.write("docker.json", {})

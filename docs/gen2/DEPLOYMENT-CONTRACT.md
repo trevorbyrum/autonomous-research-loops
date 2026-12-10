@@ -543,6 +543,9 @@ layer → commit receipt).
 are literal `passed: true` with a receipt pin. The DEBT-004 row is exactly `{"name": "DEBT-004", "passed": false}`: no receipt key, no other key. Its `experiment` object has exactly the keys `invocation_id`, `topic_id`, `config_bundle_hash` and
 `not_before`, each a non-empty string. Its policy has `max_attempts` 1 and `ceiling_minor_units` equal to `upper_minor_units` (one U). `policy.deadline_at` is the end of the window. The `credential_ref` names a disposable login session.
 
+**Egress profile.** A real-route record's plan names the approved egress bridge (`egress_network_id`, `egress_name`, `egress_subnet`, `egress_gateway`) and the relay's resolver (`egress_dns`, one IPv4 literal, neither loopback nor unspecified; N10 revision 4, pending Trevor).
+The values come from the approval row, never from defaults. The resolver applies to the real relay create only. A real plan missing any of them is refused before any Docker action; a fixture-route record carries none.
+
 **Manifest.** The deployment manifest claims `qualification_state: "rejection_experiment"`. The record and manifest must agree on route and on this state. The backend refuses a plan whose experiment marking differs from its manifest's state.
 
 **Authorization.** A third protected file, `rejection-experiment-authorization/1`, holds `record_pin`, `manifest_pin`, a copy of the record's `experiment` object, `ruling_ref` and `approved_at`. It names the pair; the pair never names it, so
@@ -561,7 +564,7 @@ An expiry more than 120 seconds ahead of the receiver is invalid. The supervisor
 An expired call leaves any committed intent, occupied slot and possible U in place. A child that already started can still finish and record its result.
 This uses a stable same-host UTC clock. A decision before expiry can commit afterward, and a process can pause after the final start check. Provider receipt time is outside this bound.
 
-**Outcomes.** DEBT-004 passes only when the independent verifier accepts a receipt showing, for that one invocation on the real route: exactly one relay row to the pinned upstream with status 401 from upstream; a non-zero runner exit; a
+**Outcomes.** DEBT-004 passes only when the independent verifier accepts a receipt showing, for that one invocation on the real route: exactly one relay row that reached a single IPv4:443 upstream (the relay verified it as the provider by name and CA; N10 revision 3, Trevor, 2026-12-09) with status 401 from upstream; a non-zero runner exit; a
 confirmed end; a current-origin `dispatch_result` carrying the rejection and charging U; the dated `failing` fact; the owned typed hold; and terminal FAILED with retained evidence. Any other end leaves DEBT-004 open: an accepted credential, a
 transport failure, an unknown or ambiguous end, a classified rejection the Router did not record, any fixture-route run, the authorization itself, and loading the record. An accepted credential retains the observed outcome and the full U,
 consumes the attempt, and ends the experiment. A further attempt needs a new record, a new authorization, a new engine process and a new send release. Unknown or ambiguous ends keep §4.1's fixed-U stop.

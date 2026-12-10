@@ -33,7 +33,7 @@ MANIFEST = canonical.canonical_bytes(child.manifest_for())   # the bytes the liv
 WALK_EXPIRY = "2026-09-27T10:00:20Z"
 SCOPE = ["model", "delegates", "retries", "verification", "gateway", "maintenance"]
 
-EGRESS = {"network_id": "c" * 64, "name": "example-egress", "subnet": "192.0.2.0/29", "gateway": "192.0.2.1"}
+EGRESS = {"network_id": "c" * 64, "name": "example-egress", "subnet": "192.0.2.0/29", "gateway": "192.0.2.1", "dns": "198.51.100.53"}
 EGRESS_TEMPLATE = {"egress_" + key: value for key, value in EGRESS.items()}
 
 
@@ -45,7 +45,7 @@ def record_doc(root, route="fixture", **over):
                       "currency": "USD", "ceiling_scope": SCOPE, "policy_version": "v1"},
            "upper_minor_units": 400,
            "plan": {"engine_jobs": str(root / "jobs"), "host_jobs": "/host/jobs", "slots": {"out": "/host/out", "evidence": "/host/ev"}, "seed": "/host/seed",
-                    **({"upstream": "203.0.113.7:443", "provider_auth": "/host/relay/provider-auth.conf", "provider_ca": "/host/relay/provider-ca.pem"} if route == "real" else {})},
+                    **({"provider_auth": "/host/relay/provider-auth.conf"} if route == "real" else {})},
            **({"deployment_id": "dep-1", "provider_route": "openai/codex", "runner_version": "1.2.3", "affected_lanes": ["codex"]} if route == "real" else {})}
     return {**doc, **over}
 
@@ -156,7 +156,9 @@ class PlanAndGate(LiveWorld):
         base = record_doc(self.root, "real")
         approved = {**base["plan"], **EGRESS_TEMPLATE}
         for case, template, ok in (("approved", approved, True), ("name as ID", {**approved, "egress_network_id": "example-egress"}, False),
-                                   ("ID only", {**base["plan"], "egress_network_id": EGRESS["network_id"]}, False), ("none", base["plan"], False)):
+                                   ("ID only", {**base["plan"], "egress_network_id": EGRESS["network_id"]}, False), ("none", base["plan"], False),
+                                   ("no resolver", {k: v for k, v in approved.items() if k != "egress_dns"}, False),
+                                   *((f"resolver {bad!r}", {**approved, "egress_dns": bad}, False) for bad in ("127.0.0.1", "0.0.0.0", "2001:db8::53", "resolver.example", "", None))):
             with self.subTest(case):
                 data, pin = sealed({**base, "plan": template})
                 real = auth.QualifiedAuthority(self.root / "jobs", record=data, pin=pin, manifest=MANIFEST, stage=self.spool.stage)
@@ -166,11 +168,12 @@ class PlanAndGate(LiveWorld):
                 else:
                     with self.assertRaises(LiveProfileRefused):
                         real.plan(order)
-        fixture = {**record_doc(self.root), "plan": {**record_doc(self.root)["plan"], "egress_network_id": "c" * 64}}   # a fixture route has no bridge
-        data, pin = sealed(fixture)
-        with self.assertRaises(LiveProfileRefused):
-            auth.QualifiedAuthority(self.root / "jobs", record=data, pin=pin, manifest=MANIFEST, stage=self.spool.stage).plan(
-                {"invocation_id": MAIN, "topic_id": rf.TOPIC, "config_bundle_hash": rf.CONFIG})
+        for key in ("egress_network_id", "egress_dns"):   # a fixture route has no bridge and no resolver
+            fixture = {**record_doc(self.root), "plan": {**record_doc(self.root)["plan"], key: EGRESS_TEMPLATE[key]}}
+            data, pin = sealed(fixture)
+            with self.subTest(fixture=key), self.assertRaises(LiveProfileRefused):
+                auth.QualifiedAuthority(self.root / "jobs", record=data, pin=pin, manifest=MANIFEST, stage=self.spool.stage).plan(
+                    {"invocation_id": MAIN, "topic_id": rf.TOPIC, "config_bundle_hash": rf.CONFIG})
 
     def test_the_relays_provider_files_come_only_from_the_protected_template_real_route_only(self):
         base = record_doc(self.root, "real")
@@ -178,16 +181,23 @@ class PlanAndGate(LiveWorld):
         order = {"invocation_id": MAIN, "topic_id": rf.TOPIC, "config_bundle_hash": rf.CONFIG}
         plan = lambda doc: auth.QualifiedAuthority(self.root / "jobs", record=sealed(doc)[0], pin=sealed(doc)[1], manifest=MANIFEST, stage=self.spool.stage)
         planned = plan(base).plan(order)
-        self.assertEqual({k: planned[k] for k in auth.RELAY_PROVIDER}, {"provider_auth": "/host/relay/provider-auth.conf", "provider_ca": "/host/relay/provider-ca.pem"})
+        self.assertEqual({k: planned[k] for k in auth.RELAY_PROVIDER}, {"provider_auth": "/host/relay/provider-auth.conf"})
         self.assertFalse(any(k in planned["binds"] for k in auth.RELAY_PROVIDER))               # the runner's binds are the fixed three
-        for label, change in (("auth missing", {"provider_auth": None}), ("ca relative", {"provider_ca": "ca.pem"}), ("auth dotdot", {"provider_auth": "/a/../b"}), ("auth empty", {"provider_auth": ""})):
+        for label, change in (("auth missing", {"provider_auth": None}), ("auth relative", {"provider_auth": "auth.conf"}), ("auth dotdot", {"provider_auth": "/a/../b"}), ("auth empty", {"provider_auth": ""})):
             template = {k: v for k, v in {**base["plan"], **change}.items() if v is not None}
             with self.subTest(label):
                 data, pin = sealed({**base, "plan": template})
                 self.assertIsNone(auth.verify_record(data, pin, MANIFEST))
         fixture = record_doc(self.root)
-        data, pin = sealed({**fixture, "plan": {**fixture["plan"], "provider_ca": "/host/relay/provider-ca.pem"}})
+        data, pin = sealed({**fixture, "plan": {**fixture["plan"], "provider_auth": "/host/relay/provider-auth.conf"}})
         self.assertIsNone(auth.verify_record(data, pin, MANIFEST))                                # a fixture route has no provider files
+        for doc in (base, fixture):                                                               # the retired address and CA operands refuse on either route
+            data, pin = sealed(doc)
+            self.assertIsNotNone(auth.verify_record(data, pin, MANIFEST))
+            for key, value in (("upstream", "203.0.113.7:443"), ("provider_ca", "/host/relay/provider-ca.pem"), ("upstream", None)):
+                with self.subTest(route=doc["route"], key=key, value=value):
+                    data, pin = sealed({**doc, "plan": {**doc["plan"], key: value}})
+                    self.assertIsNone(auth.verify_record(data, pin, MANIFEST))
         planned = plan({**fixture, "plan": {**fixture["plan"], "dummy_auth": "/host/relay/dummy-auth.conf", "dummy_ca": "/host/relay/dummy-ca.pem"}}).plan(order)
         self.assertFalse({"dummy_auth", "dummy_ca", *auth.RELAY_PROVIDER} & set(planned))        # dummy keys in a fixture template are never projected
 
@@ -632,8 +642,8 @@ class StartFence(LiveWorld):
 
 class RealRoute(LiveWorld):
     CHANGE = {"route": "real", "plan": {"engine_jobs": "", "host_jobs": "/host/jobs", "slots": {"out": "/host/out", "evidence": "/host/ev"}, "seed": "/host/seed",
-                                        "upstream": "203.0.113.7:443", **EGRESS_TEMPLATE,
-                                        "provider_auth": "/host/relay/provider-auth.conf", "provider_ca": "/host/relay/provider-ca.pem"}}
+                                        **EGRESS_TEMPLATE,
+                                        "provider_auth": "/host/relay/provider-auth.conf"}}
 
     def make_router(self, **overrides):
         self.CHANGE = {**self.CHANGE, "plan": {**self.CHANGE["plan"], "engine_jobs": str(self.root / "jobs")}}
@@ -642,10 +652,10 @@ class RealRoute(LiveWorld):
                                                  read=lambda topic, digest: self.spool.read(digest, topic_id=topic))
         return super(LiveWorld, self).make_router(dispatch_authority=self.authority, **overrides)
 
-    def test_the_real_plan_carries_the_upstream_the_judgment_output_and_the_bridge_id(self):
+    def test_the_real_plan_carries_no_address_the_judgment_output_and_the_bridge_id(self):
         plan = self.prepare(self.live_supervisor()).read("docker-plan.json")
-        self.assertEqual((plan["route"], plan["output"], plan["upstream"], plan["egress"], plan["origin"]["deployment_id"]),
-                         ("real", "judgment", "203.0.113.7:443", EGRESS, "dep-1"))
+        self.assertEqual((plan["route"], plan["output"], "upstream" in plan, plan["egress"], plan["origin"]["deployment_id"]),
+                         ("real", "judgment", False, EGRESS, "dep-1"))
 
     def test_a_rejected_credential_end_carries_the_routers_rejection_operands_from_the_backends_own_records(self):
         supervisor = self.live_supervisor()

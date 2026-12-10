@@ -48,6 +48,10 @@ class Operands(unittest.TestCase):
         view = dict(record=record, manifest=manifest, receipts={})
         data, _ = operands.pack(view)
         self.assertEqual(json.loads(data)["plan"], files)
+        self.assertEqual(files, {"provider_auth": "/cfg/provider-auth.conf"})
+        for retired, value in (("upstream", "203.0.113.7:443"), ("provider_ca", "/cfg/provider-ca.pem"), ("upstream", None)):
+            with self.subTest(retired=retired, value=value), self.assertRaisesRegex(ValueError, "provider file operand"):
+                operands.pack(view | {"record": record | {"plan": record["plan"] | {retired: value}}})
         for key in files:
             for replacement in (None, "/tmp/unreviewed"):
                 with self.subTest(key=key, replacement=replacement), self.assertRaisesRegex(ValueError, "provider file operand"):

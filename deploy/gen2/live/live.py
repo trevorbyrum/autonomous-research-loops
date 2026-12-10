@@ -4,7 +4,6 @@ No filesystem, credential acquisition, launcher or qualification authority.
 """
 import base64
 import hashlib
-import ipaddress
 import json
 import re
 
@@ -37,19 +36,19 @@ def model_catalog(offline):
 
 
 def relay_config(view):
-    """Use only carried public operands; the operator separately approves this fixed IP."""
+    """No address operand: nginx looks the fixed name up once, at relay start; the relay image's own CA bundle verifies it (N10 revision 3)."""
     base = pinned(view["fixture_relay"], RELAY_SHA)
-    upstream = str(ipaddress.IPv4Address(view["provider_ip"]))
     base = base.replace("client_max_body_size 1m;", "client_max_body_size 128k;\n"
                         "    limit_req_zone $binary_remote_addr zone=model:1m rate=1r/m;\n"
                         "    limit_req_status 429;")
     base = base.replace("proxy_pass http://172.31.252.3:8081/v1/responses;",
                         "limit_req zone=model nodelay;\n"  # omitted burst means B=0
-                        f"            proxy_pass https://{upstream}:443/backend-api/codex/responses;\n"
+                        "            proxy_pass https://chatgpt.com:443/backend-api/codex/responses;\n"
                         "            proxy_ssl_server_name on;\n"
                         "            proxy_ssl_name chatgpt.com;\n"
                         "            proxy_ssl_verify on;\n"
-                        "            proxy_ssl_trusted_certificate /etc/gen2/provider-ca.pem;\n"
+                        "            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;\n"
+                        "            proxy_ssl_verify_depth 2;\n"
                         "            proxy_ssl_protocols TLSv1.2 TLSv1.3;")
     return base.replace("proxy_set_header Authorization $http_authorization;",
                         "include /etc/gen2/provider-auth.conf;\n"
