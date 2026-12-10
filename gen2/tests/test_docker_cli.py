@@ -19,7 +19,7 @@ from gen2.supervisor.isolation import LiveProfileRefused
 from gen2.supervisor.spool import Spool, SpoolConflict
 
 CID, NET, GENERATION = "a" * 64, "b" * 64, "c" * 32
-EGRESS = {"name": "example-egress", "subnet": "192.0.2.0/29", "gateway": "192.0.2.1"}
+EGRESS = {"name": "example-egress", "subnet": "192.0.2.0/29", "gateway": "192.0.2.1", "dns": "198.51.100.53"}
 
 
 class DockerBoundary(unittest.TestCase):
@@ -501,8 +501,11 @@ class DockerBoundary(unittest.TestCase):
         self.assertEqual(initializer[-3:], ("-m", "gen2.supervisor.docker_cli", GENERATION))
         fixture_relay = argv("relay", {"route": "fixture"})
         self.assertNotIn("provider", " ".join(fixture_relay))
+        self.assertNotIn("--dns", fixture_relay)
         self.cli.manifest = {**self.cli.manifest, "route": "real"}   # the plan's real route must be the admitted manifest's
-        real_relay = argv("relay", {"route": "real", **files})
+        real_relay = argv("relay", {"route": "real", **files, "egress": {"dns": "198.51.100.53"}})
+        self.assertEqual([value for flag, value in zip(real_relay, real_relay[1:]) if flag == "--dns"], ["198.51.100.53"])   # the plan's operand, once
+        self.assertLess(real_relay.index("--dns"), real_relay.index("sha256:" + CID))
         self.assertIn(f"type=bind,src={files['provider_auth']},dst=/etc/gen2/provider-auth.conf,readonly", real_relay)
         self.assertNotIn("provider", " ".join(argv("initializer", {"route": "real", **files})))      # only the relay sees them
         for label, plan in (("real without it", {"route": "real"}), ("real with a CA file", {"route": "real", **files, "provider_ca": "/protected/provider-ca.pem"})):
@@ -593,7 +596,7 @@ class DockerBoundary(unittest.TestCase):
                 ("capture with the pair", self.capture_backend(plan={"route": "fixture", **dummies}), [*plain, auth(dummies["dummy_auth"]), bundle]),
                 ("capture without keys", self.capture_backend(plan={"route": "fixture"}), plain), ("capture, route omitted, no keys", self.capture_backend(), plain),
                 ("qualified fixture", self.capture_backend(capture=False, plan={"route": "fixture"}), plain),
-                ("matched real", self.capture_backend("real", False, {"route": "real", **providers}), [*plain, auth(providers["provider_auth"])])):
+                ("matched real", self.capture_backend("real", False, {"route": "real", "egress": {"dns": "198.51.100.53"}, **providers}), [*plain, auth(providers["provider_auth"])])):
             with self.subTest(label):
                 self.assertEqual(self.relay_mounts(cli), expected)
         self.assertEqual(self.relay_mounts(self.capture_backend(plan={"route": "fixture", **dummies}), "initializer"), ["type=bind,src=/slots/evidence,dst=/evidence", "type=bind,src=/slots/out,dst=/out"])

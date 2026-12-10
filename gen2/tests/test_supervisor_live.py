@@ -33,7 +33,7 @@ MANIFEST = canonical.canonical_bytes(child.manifest_for())   # the bytes the liv
 WALK_EXPIRY = "2026-09-27T10:00:20Z"
 SCOPE = ["model", "delegates", "retries", "verification", "gateway", "maintenance"]
 
-EGRESS = {"network_id": "c" * 64, "name": "example-egress", "subnet": "192.0.2.0/29", "gateway": "192.0.2.1"}
+EGRESS = {"network_id": "c" * 64, "name": "example-egress", "subnet": "192.0.2.0/29", "gateway": "192.0.2.1", "dns": "198.51.100.53"}
 EGRESS_TEMPLATE = {"egress_" + key: value for key, value in EGRESS.items()}
 
 
@@ -156,7 +156,9 @@ class PlanAndGate(LiveWorld):
         base = record_doc(self.root, "real")
         approved = {**base["plan"], **EGRESS_TEMPLATE}
         for case, template, ok in (("approved", approved, True), ("name as ID", {**approved, "egress_network_id": "example-egress"}, False),
-                                   ("ID only", {**base["plan"], "egress_network_id": EGRESS["network_id"]}, False), ("none", base["plan"], False)):
+                                   ("ID only", {**base["plan"], "egress_network_id": EGRESS["network_id"]}, False), ("none", base["plan"], False),
+                                   ("no resolver", {k: v for k, v in approved.items() if k != "egress_dns"}, False),
+                                   *((f"resolver {bad!r}", {**approved, "egress_dns": bad}, False) for bad in ("127.0.0.1", "0.0.0.0", "2001:db8::53", "resolver.example", "", None))):
             with self.subTest(case):
                 data, pin = sealed({**base, "plan": template})
                 real = auth.QualifiedAuthority(self.root / "jobs", record=data, pin=pin, manifest=MANIFEST, stage=self.spool.stage)
@@ -166,11 +168,12 @@ class PlanAndGate(LiveWorld):
                 else:
                     with self.assertRaises(LiveProfileRefused):
                         real.plan(order)
-        fixture = {**record_doc(self.root), "plan": {**record_doc(self.root)["plan"], "egress_network_id": "c" * 64}}   # a fixture route has no bridge
-        data, pin = sealed(fixture)
-        with self.assertRaises(LiveProfileRefused):
-            auth.QualifiedAuthority(self.root / "jobs", record=data, pin=pin, manifest=MANIFEST, stage=self.spool.stage).plan(
-                {"invocation_id": MAIN, "topic_id": rf.TOPIC, "config_bundle_hash": rf.CONFIG})
+        for key in ("egress_network_id", "egress_dns"):   # a fixture route has no bridge and no resolver
+            fixture = {**record_doc(self.root), "plan": {**record_doc(self.root)["plan"], key: EGRESS_TEMPLATE[key]}}
+            data, pin = sealed(fixture)
+            with self.subTest(fixture=key), self.assertRaises(LiveProfileRefused):
+                auth.QualifiedAuthority(self.root / "jobs", record=data, pin=pin, manifest=MANIFEST, stage=self.spool.stage).plan(
+                    {"invocation_id": MAIN, "topic_id": rf.TOPIC, "config_bundle_hash": rf.CONFIG})
 
     def test_the_relays_provider_files_come_only_from_the_protected_template_real_route_only(self):
         base = record_doc(self.root, "real")

@@ -543,6 +543,9 @@ layer → commit receipt).
 are literal `passed: true` with a receipt pin. The DEBT-004 row is exactly `{"name": "DEBT-004", "passed": false}`: no receipt key, no other key. Its `experiment` object has exactly the keys `invocation_id`, `topic_id`, `config_bundle_hash` and
 `not_before`, each a non-empty string. Its policy has `max_attempts` 1 and `ceiling_minor_units` equal to `upper_minor_units` (one U). `policy.deadline_at` is the end of the window. The `credential_ref` names a disposable login session.
 
+**Egress profile.** A real-route record's plan names the approved egress bridge (`egress_network_id`, `egress_name`, `egress_subnet`, `egress_gateway`) and the relay's resolver (`egress_dns`, one IPv4 literal, neither loopback nor unspecified; N10 revision 4, pending Trevor).
+The values come from the approval row, never from defaults. The resolver applies to the real relay create only. A real plan missing any of them is refused before any Docker action; a fixture-route record carries none.
+
 **Manifest.** The deployment manifest claims `qualification_state: "rejection_experiment"`. The record and manifest must agree on route and on this state. The backend refuses a plan whose experiment marking differs from its manifest's state.
 
 **Authorization.** A third protected file, `rejection-experiment-authorization/1`, holds `record_pin`, `manifest_pin`, a copy of the record's `experiment` object, `ruling_ref` and `approved_at`. It names the pair; the pair never names it, so

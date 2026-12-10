@@ -42,7 +42,7 @@ RETIRED = ("upstream", "provider_ca")   # former provider address and CA operand
 RELAY_DUMMY = {"dummy_auth": ("dummy-auth.conf", "etc/gen2/provider-auth.conf"), "dummy_ca": ("dummy-ca.pem", "etc/ssl/certs/ca-certificates.crt")}
 MODEL = "gpt-6.1-terra"
 NETWORKS = {"job": "172.31.254.0/29", "fixture": "172.31.252.0/29"}
-EGRESS_FIELDS = ("network_id", "name", "subnet", "gateway")
+EGRESS_FIELDS = ("network_id", "name", "subnet", "gateway", "dns")
 
 
 def require(ok, reason):
@@ -51,16 +51,17 @@ def require(ok, reason):
 
 
 def validate_egress(egress):
-    """Refuse an incomplete or inconsistent approved bridge before any Docker action."""
+    """Refuse an incomplete or inconsistent approved bridge or relay resolver before any Docker action."""
     reason = "profile_egress_network"
     require(isinstance(egress, dict) and all(isinstance(egress.get(k), str) for k in EGRESS_FIELDS), reason)
     require(CID.fullmatch(egress["network_id"]) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", egress["name"]), reason)
     try:
-        subnet, gateway = IPv4Network(egress["subnet"]), IPv4Address(egress["gateway"])
+        subnet, gateway, dns = IPv4Network(egress["subnet"]), IPv4Address(egress["gateway"]), IPv4Address(egress["dns"])
     except ValueError:
         raise LiveProfileRefused(reason) from None
     require(str(subnet) == egress["subnet"] and subnet.prefixlen <= 30
-            and subnet.network_address < gateway < subnet.broadcast_address and gateway != subnet[2], reason)
+            and subnet.network_address < gateway < subnet.broadcast_address and gateway != subnet[2]
+            and not (dns.is_loopback or dns.is_unspecified), reason)
 
 
 def _binding(record):
@@ -410,7 +411,8 @@ class DockerCLI:
             args.extend(("--user", "0:0", "--cap-add", "CHOWN", "--entrypoint", "/usr/local/bin/python",   # the engine image's own ENTRYPOINT is gen2.app.engine
                          self.manifest["images"]["engine"]["pin"], "-m", "gen2.supervisor.docker_cli", generation))
         else:   # an explicit command: the image's CMD (`nginx -g "daemon off;"`) would duplicate the directive the mounted conf already carries
-            args.extend(("--user", "10001:10001", "--sysctl", "net.ipv4.ip_forward=0", "--ip", "172.31.254.2", self.manifest["images"]["relay"]["pin"],
+            resolver = ("--dns", self.plan["egress"]["dns"]) if route == "real" else ()   # the approved resolver, never the daemon's default
+            args.extend(("--user", "10001:10001", "--sysctl", "net.ipv4.ip_forward=0", "--ip", "172.31.254.2", *resolver, self.manifest["images"]["relay"]["pin"],
                          "nginx", "-c", "/etc/nginx/nginx.conf"))
         return self._create(role, args)
 
