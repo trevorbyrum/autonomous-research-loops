@@ -41,7 +41,7 @@ Roots are environment variables: `$GEN2_EVIDENCE` (the evidence root, outside th
 - Look up AGENTS.md only inside the repository. Read nothing outside the clone, the evidence directory and this file.
 
 ## Campaign procedure (at phase gates, report-only)
-1. Clone at the `origin/gen2` head as in Procedure step 1, build the venv as in step 2, and read `GEN2_BASE` from the header of `docs/gen2/MUTATION-LEDGER.md`.
+1. Clone at the `origin/gen2` head as in Procedure step 1, build the venv as in step 2, and take `GEN2_BASE` from the request.
 2. Run `make gen2-mutation-report` unpiped, under `flock "$GEN2_HEAVY_LOCK" systemd-run --user --wait --collect --unit=gen2-campaign-<date> -p MemoryMax=20G`. (`make gen2-campaign GEN2_BASE=<last-campaign-sha>` is the manual form.)
 3. Write the log, `<target>.exit.json` and `mutation-report.json` to `$GEN2_EVIDENCE/mutation-campaigns/<date>/`.
 4. Report the head SHA and the survivors (file:line, operator). The orchestrator records them in the ledger.

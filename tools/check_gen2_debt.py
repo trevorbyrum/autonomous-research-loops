@@ -13,7 +13,8 @@ something is used): not mitigations, but they must not be lost, whoever
 assigned them. An epistemic fact (a documented boundary of the trust model,
 finite testing, a language limit) is neither and has no entry.
 
-Two files, both read from the repository root:
+Two files, both read under --root (the project keeps its own in private records,
+so the orchestrator runs this, not the build):
   docs/gen2/DEBT-REGISTER.md   the entries
   docs/gen2/phase-status.json  {"phases": {"<id>": "<state>"},
                                 "tasks": {"<id>": {"phase": "<id>", "state": "<state>"}}}

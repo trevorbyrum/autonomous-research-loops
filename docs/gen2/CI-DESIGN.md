@@ -98,19 +98,18 @@ Engine work fixes **worker budgeting**: mutation jobs come from the container's 
 ### 3.3 Tiers and the mutation selector
 
 - **T0 (every push):**
-  - `gen2-sqlite`, `gen2-boundaries`, `gen2-size`, `gen2-schemas`, `gen2-ddl`, `gen2-catalog-check`, `gen2-complexity` (radon cyclomatic ceilings, absolute, no ledger), `gen2-debt`, `gen2-locators` (which also runs the traceability check; there is no separate target);
+  - `gen2-sqlite`, `gen2-boundaries`, `gen2-size`, `gen2-schemas`, `gen2-ddl`, `gen2-catalog-check`, `gen2-complexity` (radon cyclomatic ceilings, absolute, no ledger), `gen2-locators` (which also runs the traceability check; there is no separate target);
   - the protected-path and test-integrity reports;
   - a secret and personal-data scan.
 
   It runs inside the no-egress boundary (§3.6), because these are candidate-controlled checkers.
 - **Acceptance tests:** the engine suite, the gateway suite without a DB and the gateway suite with a DB. JUnit for each. A report of **executed test identities and unexpected skips**, compared against the expected set.
-- **Mutation:** weekly and report-only over production lines changed since the last campaign (`make gen2-campaign GEN2_BASE=<last-campaign-sha>`); full tree at phase gates; survivors go to `docs/gen2/MUTATION-LEDGER.md`. Selection is native git changed-line filtering against `GEN2_BASE`; selected and omitted files are recorded in the mutation report. The unmutated baseline is kept; per-test oracle review stays with Gate C.
+- **Mutation:** weekly and report-only over production lines changed since the last campaign (`make gen2-campaign GEN2_BASE=<last-campaign-sha>`); full tree at phase gates; survivors go to the private MUTATION-LEDGER. Selection is native git changed-line filtering against `GEN2_BASE`; selected and omitted files are recorded in the mutation report. The unmutated baseline is kept; per-test oracle review stays with Gate C.
 
 ### 3.4 Protected-path and test-integrity review signals (R2)
 
 - **Protected set:** exact repository-relative paths with owners. Changes are evaluated against the **trusted base policy**, so a candidate can't silently change what is protected. The set:
   - the oracle (`gateway/tests/oracle/**`, `gateway/tests/test_oracle.py`);
-  - `DEBT-REGISTER.md`, `phase-status.json`;
   - `gen2/boundaries.toml`, `docs/gen2/BOUNDARIES.md`, INVARIANTS, BUILD-CHARTER, ENVIRONMENT.md;
   - the Makefile, test discovery and runners;
   - the policy checker and its config, requirements and the image contract;
@@ -255,7 +254,7 @@ Gate D stays fresh-session. A CI pass is never acceptance of the tests or of the
 
   When D2 is approved, the charter's "branch `gen2` only" coder line is narrowly amended to allow task branches and worktrees. That amendment does not authorise extra coders or agent merges.
 
-- **The orchestrator owns shared state** (BUILD-STATE, REVIEW-LOG, phase-status) and **serialises** acceptance, integration and phase transitions.
+- **The orchestrator owns shared state** (BUILD-STATE, REVIEW-LOG, phase-status; private records) and **serialises** acceptance, integration and phase transitions.
 - After a rebase onto the accepted integration head, there is no mutation or metrics state to regenerate. Baselines are never mechanically merged, identity serials are never reused, and stale traces are never accepted.
 - **WIP limit** on the review queue.
 - **A second coder** only after measuring review and CI capacity, and only for tasks that are disjoint in *contracts and shared metadata*, not just file paths.

@@ -311,7 +311,7 @@ wiring, DDL, migration, store, clock or provider call is added in 3a.
 
 ### 2c-3a repairs: standing and sound certain-answer bounds
 
-The representation follows `research/2c-coverage-unknown-20261009.md` (F1).
+The representation follows the 2c coverage-unknown research note of 2026-10-09 (F1), kept in the private records.
 `window_standings()` sits beside the unchanged E-4 `saturation_passes()`
 eligibility view. It accounts for every attempted research invocation, with
 its transitive delegates forming one window rather than additional windows.
@@ -547,7 +547,7 @@ confidence and old `/1` meaning, and pair every new guard with a mutant.
 ### 2c-4a: ruled design and split (2026-10-09, before code)
 
 Input tip: `5d03caab6ffad2c31e4c3b5fdea676bcb8f0282d`, branch `gen2`.
-The operator rulings in `docs/gen2/tasks/2c-4.md` and `history: tasks/2c-4a.md` (moved to the dossier-history evidence directory, 2026-10-27) supersede the
+The operator rulings in the 2c-4 task brief (kept in the private records) and `history: tasks/2c-4a.md` (moved to the dossier-history evidence directory, 2026-10-27) supersede the
 original decision boundary above. Adopt vocabulary A and confidence A;
 the reconciliation table stands, with `open` admitted as a separate
 not-yet-assessed state. Every contradiction and deferral record survives.
