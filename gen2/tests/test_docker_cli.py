@@ -30,7 +30,8 @@ class DockerBoundary(unittest.TestCase):
         self.real_read_bytes = Path.read_bytes
         self.job = jobs.Job(self.root, "job-fixture")
         self.job.prepare({"test": "unqualified offline fixture", "deadline_at": "1970-01-01T00:20:10Z"})   # 210 s after the injected clock: the allowance ends at now() + 120
-        self.job.write("docker-plan.json", {"origin": {"invocation": "fixture", "invocation_id": "inv_fixture0001"}, "paths": [str(self.root)]})
+        self.job.write("docker-plan.json", {"origin": {"invocation": "fixture", "invocation_id": "inv_fixture0001"},
+                                           "generation": GENERATION, "paths": [str(self.root)]})
         self.job.write("docker.json", {})   # what the fresh-attempt transition in `run` creates; methods driven directly start from an attempt in progress
         self.pin = "sha256:" + hashlib.sha256(b"configuration").hexdigest()
         self.manifest = {"version": 1, "tree": "reviewed-tree", "platform": "linux/amd64", "route": "fixture",
@@ -102,21 +103,42 @@ class DockerBoundary(unittest.TestCase):
 
     def test_cli_failure_journals_bounded_diagnostics_and_excludes_container_logs(self):
         diagnostics = b"Error response from daemon: Pool overlaps with other one on this address space"
+        sensitive = b"synthetic-secret-value"
         with mock.patch.object(d.Path, "read_bytes", return_value=b"pinned"), \
                 mock.patch.object(d, "CLI_SHA", hashlib.sha256(b"pinned").hexdigest()):
-            for args, code, stderr in ((("network", "create", "job"), 1, diagnostics),
-                                       (("inspect", CID), 0, b"x" * 5000),
-                                       (("logs", CID), 1, b"container stderr")):
+            for args, code, stderr, expected in ((("network", "create", "job"), 1, diagnostics + b" " + sensitive, "network_pool_overlap"),
+                                                 (("network", "create", "warning"), 0, sensitive, "unrecognized"),
+                                                 (("inspect", CID), 1, sensitive, "unrecognized"),
+                                                 (("inspect", NET), 0, b"x" * 4096 + diagnostics, "unrecognized"),
+                                                 (("logs", CID), 1, sensitive, None)):
                 with self.subTest(args=args):
-                    self.execute.return_value = (code, b"", stderr)
+                    # An injected transport can return oversize bytes. Native capture raises before returning.
+                    self.execute.return_value = (code, sensitive, stderr)
                     with self.assertRaisesRegex(LiveProfileRefused, "^cli_failed$"):
                         self.cli._command(args)
-                    entry = next(e for e in self.job.read("docker.json").values() if e["intent"][3:] == list(args))
+                    journal = self.job.read("docker.json")
+                    self.assertNotIn(sensitive.decode(), json.dumps(journal))
+                    entry = next(e for e in journal.values() if e["intent"][3:] == list(args))
                     self.assertEqual(entry["exit_code"], code)
-                    if args[0] == "logs":
+                    if expected is None:
                         self.assertNotIn("stderr", entry)
+                        self.assertNotIn("stdout", entry)
                     else:
-                        self.assertEqual(entry["stderr"].encode(), stderr[:4096])
+                        self.assertIn("stderr", entry)
+                        self.assertEqual(entry["stderr"], expected)
+
+    def test_native_stderr_overflow_leaves_only_the_mutation_intent(self):
+        def execute(job, argv, env, deadline, bounds):
+            command = (sys.executable, "-c", "import sys; sys.stderr.write('x' * 4097)")
+            return d.capture(job, command, env, deadline, bounds)
+
+        args = ("network", "rm", NET)
+        with mock.patch.object(d.Path, "read_bytes", autospec=True, side_effect=lambda p: b"pinned" if str(p) == d.CLI else self.real_read_bytes(p)), \
+                mock.patch.object(d, "CLI_SHA", hashlib.sha256(b"pinned").hexdigest()):
+            with self.assertRaisesRegex(LiveProfileRefused, "^cli_overflow$"):
+                d._journal_command(self.job, execute, time.monotonic, args, time.monotonic() + 5)
+        self.assertEqual(list(self.job.read("docker.json").values()),
+                         [{"intent": [d.CLI, "--host", "unix://" + d.SOCKET, *args]}])
 
     STARTED, FINISHED = "2026-11-08T10:00:00.123456789Z", "2026-11-08T10:00:05.5Z"
 
@@ -845,8 +867,9 @@ class DockerBoundary(unittest.TestCase):
                     self.assertEqual(len(refs), 6)
                     self.assertEqual(self.job.read("docker-complete.json")["disposition"]["disposition"], "unknown")
                     watch.assert_has_calls([mock.call.start(CID), mock.call.close_admission(), mock.call.end(CID), mock.call.endpoint("disconnect", NET, CID), mock.call._command(("network", "inspect", NET)), mock.call.inspect(CID), mock.call.drain(), mock.call.contain(relay, role="relay"), mock.call.end(relay, "relay"), mock.call.contain(fixture_id, role="fixture"), mock.call.end(fixture_id, "fixture"), mock.call._command(("wait", fixture_id), long=False), mock.call.inspect(fixture_id), mock.call.logs(CID)])
-                    self.assertEqual(watch.mock_calls[-3:], [mock.call._command(("rm", relay)), mock.call._command(("rm", CID)),
-                                                            mock.call._command(("network", "rm", NET))])
+                    removals = [c.args[0] for c in watch._command.call_args_list if c.args[0][:1] == ("rm",) or c.args[0][:2] == ("network", "rm")]
+                    self.assertEqual(removals, [("rm", relay), ("network", "rm", NET)])
+                    self.refused(lambda: self.cli.remove(CID, False), "remove_before_ack")
                     self.assertEqual(batch.collect.call_count, 3)
                     self.assertEqual(self.job.read("fixture-start.json"), fixture)
                     self.assertEqual(self.job.read("fixture-end.json"), final)
@@ -874,6 +897,7 @@ class DockerBoundary(unittest.TestCase):
                         egress={"network_id": egress, **EGRESS})
         self.job.write("identity.json", {"pid": os.getpid()})
         self.job.write("docker-plan.json", cli.plan)
+        self.job.write("order.json", {**self.job.read("order.json"), "plan": cli.plan})
         self.job.write("docker.json", {})
         relay = "e" * 64
         record = {"Id": relay, "Image": "sha256:" + CID, "Config": {}, "HostConfig": {}, "NetworkSettings": {"Networks": {}}}
@@ -1028,19 +1052,25 @@ class DockerBoundary(unittest.TestCase):
         done = self.job.read("docker-complete.json")
         self.assertEqual(done["disposition"]["disposition"], "unknown")             # this fake leaves no log row; classification used route=real
         contained.assert_not_called()
-        self.assertEqual([call.args[1][3:] for call in self.execute.call_args_list[-3:]],
-                         [("rm", relay), ("rm", CID), ("network", "rm", NET)])
+        commands = [call.args[1][3:] for call in self.execute.call_args_list]
+        self.assertEqual([args for args in commands if args[:1] == ("rm",) or args[:2] == ("network", "rm")],
+                         [("rm", relay), ("network", "rm", NET)])
+        self.refused(lambda: cli.remove(CID, False), "remove_before_ack")
         self.assertEqual(self.removal_record(), {"intent": [d.CLI, "--host", "unix://" + d.SOCKET, "network", "rm", NET], "stdout": ""})
 
     def removal_record(self):
-        return next(e for e in self.job.read("docker.json").values() if e["intent"][3:] == ["network", "rm", NET])
+        receipts = [e for e in self.job.read("docker.json").values() if e["intent"][3:] == ["network", "rm", NET]]
+        self.assertEqual(len(receipts), 1, "expected one job-network removal receipt")
+        return receipts[0]
 
     def test_normal_network_removal_failure_keeps_the_end_unconfirmed(self):
         cli, egress, relay, record = self.real_world()
         error, *_ = self.real_run(cli, egress, relay, record, egress_case="rm failed")
         self.assertIsInstance(error, d.ContainFailed)
         self.assertIsNone(self.job.read("docker-complete.json"))
-        self.assertEqual(self.removal_record()["stderr"], "network has active endpoints")
+        receipt = self.removal_record()
+        self.assertIn("stderr", receipt)
+        self.assertEqual(receipt["stderr"], "network_active_endpoints")
         self.assertEqual([c.args[1][3:] for c in self.execute.call_args_list].count(("network", "rm", NET)), 1)
 
     def test_normal_publication_is_create_only_an_end_fact_that_appears_first_is_retained_and_the_run_fails_closed(self):
@@ -1179,7 +1209,9 @@ class DockerBoundary(unittest.TestCase):
         contained.assert_called_once()
         self.assertEqual(self.job.read("containment.json")["outcomes"][0]["rm"], "ok")
         self.assertNotIn("egress", self.job.read("containment.json"))
-        self.assertEqual(self.removal_record()["stdout"], "")   # the job network is removed even while the failed egress proof holds the end
+        receipt = self.removal_record()
+        self.assertIn("stdout", receipt)
+        self.assertEqual(receipt["stdout"], "")   # the job network is removed even while the failed egress proof holds the end
         self.assertIsNotNone(self.job.read(d.SEAL))
         self.assertIsNone(self.job.read("docker-complete.json"))
         batch.collect.assert_not_called()

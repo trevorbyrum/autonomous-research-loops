@@ -34,7 +34,7 @@ class Matrix(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.job = jobs.Job(self.root, "job-fixture")
-        self.job.prepare({"deadline_at": "1970-01-01T00:20:10Z"})
+        self.job.prepare({"deadline_at": "1970-01-01T00:20:10Z", "plan": VALID["docker-plan.json"]})
         pin = "sha256:" + hashlib.sha256(b"configuration").hexdigest()
         self.manifest = {"version": 1, "tree": "t", "platform": "linux/amd64", "route": "real", "socket": d.SOCKET, "cli_sha256": hashlib.sha256(b"pinned").hexdigest(), "daemon_version": "29.0.0",
                          "credential_ref": "x", "credential_version": "v1", "supervision": "supervised", "qualification_state": "qualified", "qualification_ref": pin,
@@ -158,7 +158,7 @@ class Matrix(unittest.TestCase):
                     self.assertEqual(result, "refused")
 
     def test_containment_publishes_the_end_fact_only_when_every_original_is_proven_never_created_by_an_intact_journal_and_never_replaces_it(self):
-        expected = {"docker-plan.json": {"absent": "none", "null": "held", "list": "held", "malformed": "held", "valid": "published"},
+        expected = {"docker-plan.json": {"absent": "held", "null": "held", "list": "held", "malformed": "held", "valid": "published"},
                     "docker-attempt.json": {"absent": "published", "null": "held", "list": "held", "malformed": "held", "valid": "published"},
                     "docker.json": {"absent": "held", "null": "held", "list": "held", "malformed": "held", "valid": "published"},
                     "docker-cli.json": {"absent": "published", "null": "held", "list": "held", "malformed": "held", "valid": "published"},
@@ -182,7 +182,8 @@ class Matrix(unittest.TestCase):
                     self.assertEqual(self.bytes()["docker.json"], before["docker.json"])
 
     def test_containment_owns_only_the_job_network_even_before_any_container_starts(self):
-        for case in ("removed", "already removed", "create warning", "failed create", "interrupted create", "foreign only"):
+        damage = ("generation lost", "generation swapped", "foreign id on failure", "numeric id", "boolean exit", "missing warning")
+        for case in ("removed", "already removed", "create warning", "failed create", "interrupted create", "foreign only", *damage):
             with self.subTest(case=case):
                 self.world("docker.json", "valid")
                 generation = self.job.read("docker-plan.json")["generation"]
@@ -193,7 +194,7 @@ class Matrix(unittest.TestCase):
                     "intent": [*prefix, d.NETWORKS[role], "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated",
                                f"gen2-2e1-live-{role}-{'e' * 32}"], "stdout": foreign} for role in ("fixture", "job")})
                 self.execute.reset_mock(side_effect=True)
-                held = case in {"failed create", "interrupted create"}
+                held = case in ("failed create", "interrupted create", *damage)
                 removed = case in {"removed", "create warning"}
                 results = {"create warning": [(0, owned.encode() + b"\n", b"warning")],
                            "failed create": [(1, b"", b"subnet conflict")],
@@ -203,6 +204,19 @@ class Matrix(unittest.TestCase):
                     self.execute.side_effect = results.get(case, [(0, owned.encode() + b"\n", b""), (1, b"", b"inspect unavailable")])
                     with self.assertRaises(LiveProfileRefused):
                         cli.network(generation)
+                if case == "generation lost":
+                    self.job.write("docker-plan.json", {k: v for k, v in cli.plan.items() if k != "generation"})
+                if case == "generation swapped":
+                    self.job.write("docker-plan.json", {**cli.plan, "generation": "e" * 32})
+                bad_result = {"foreign id on failure": {"exit_code": 1, "stderr": "unrecognized", "stdout": foreign},
+                              "numeric id": {"stdout": int("9" * 64)},
+                              "boolean exit": {"exit_code": False, "stderr": "unrecognized", "stdout": foreign},
+                              "missing warning": {"exit_code": 0, "stdout": foreign}}.get(case)
+                if bad_result is not None:
+                    journal = self.job.read("docker.json")
+                    create, = [entry for entry in journal.values() if entry["intent"][-1] == "gen2-2e1-live-job-" + generation]
+                    create.update(bad_result)
+                    self.job.write("docker.json", journal)
                 self.execute.reset_mock(side_effect=True)
                 if case == "already removed":
                     cli._command(("network", "rm", owned))

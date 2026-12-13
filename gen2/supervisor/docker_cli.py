@@ -523,8 +523,7 @@ class DockerCLI:
             usage = "recorded"
         except LiveProfileRefused:
             usage = "refused"
-        for cid in (relay, runner):
-            self._command(("rm", cid))
+        self._command(("rm", relay))
         self._command(("network", "rm", network))
         require(self.job.create("docker-complete.json", {"origin": self.plan["origin"], "refs": refs, "disposition": disposition, "usage": usage}), "backend_already_complete")   # create-only: an existing end fact is retained
         return refs
@@ -547,20 +546,34 @@ def _journal_command(job, execute, now, args, deadline, bound=65536, *, mutation
         job.write("docker.json", {**journal, key: entry})
     require(deadline > now(), "cli_deadline")
     stderr_bound = 4 << 20 if logs else 4096
+    # Native capture raises cli_overflow before returning an oversized result.
     code, out, err = execute(job, argv, {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                                         "DOCKER_CONFIG": str(job.dir / "docker-config")}, deadline, (bound, stderr_bound))
     ok = code == 0 and (logs or not err) and len(out) <= bound and len(err) <= stderr_bound
     if not ok:
         entry["exit_code"] = code
-        if not logs:   # docker logs multiplexes container stderr, unlike the CLI diagnostics of the other commands
-            entry["stderr"] = err[:4096].decode("utf-8", "ignore")
+        if not logs:
+            entry["stderr"] = _cli_diagnostic(err[:stderr_bound])
+    if ok and mutation:
+        entry["stdout"] = out.decode("ascii")
     # A zero-exit network create can own an ID even when its CLI warning makes the command refuse.
-    if (ok and mutation) or (code == 0 and args[:2] == ("network", "create") and len(out) <= bound):
-        entry["stdout"] = out.decode("ascii", "strict" if ok else "replace")
+    elif code == 0 and args[:2] == ("network", "create") and len(out) <= bound:
+        stdout = out.decode("ascii", "replace")
+        if CID.fullmatch(stdout.strip()):
+            entry["stdout"] = stdout
     if mutation or not ok:
         job.write("docker.json", {**journal, key: entry})
     require(ok, "cli_failed")
     return (out, err) if logs else out
+
+
+def _cli_diagnostic(err):
+    """Retain only fixed diagnostic codes from untrusted CLI stderr."""
+    if b"Pool overlaps with other one on this address space" in err:
+        return "network_pool_overlap"
+    if b"has active endpoints" in err:
+        return "network_active_endpoints"
+    return "unrecognized"
 
 
 def _network_args(role, generation):
@@ -733,7 +746,7 @@ def contain_job(job, *, execute=capture, now=time.monotonic, clock=time.time) ->
         entry["at"] = now()
     if not unknown:
         try:
-            _contain_network(job, plan or {}, journal or {}, outcomes, execute, now)
+            _contain_network(job, plan or {}, journal or {}, attempt, outcomes, execute, now)
         except (LiveProfileRefused, OSError):
             failed = True
     record = _read(job, "docker-cli.json")   # read after the attempts: a recovery inside them may have resolved it
@@ -755,23 +768,40 @@ def contain_job(job, *, execute=capture, now=time.monotonic, clock=time.time) ->
     return outcomes
 
 
-def _contain_network(job, plan, journal, outcomes, execute, now):
+def _contain_network(job, plan, journal, attempt, outcomes, execute, now):
     if any(e["rm"] not in {"ok", "gone", "never_created"} for e in outcomes):
         return
-    generation = plan.get("generation")
-    if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation):
-        return
     prefix = [CLI, "--host", "unix://" + SOCKET]
-    creates = [entry for entry in journal.values() if entry["intent"] == prefix + list(_network_args("job", generation))]
+    creates = [entry for entry in journal.values() if entry["intent"][:5] == [*prefix, "network", "create"]]
+    if attempt is None and not creates:
+        return
+    generation = plan.get("generation")
+    require(isinstance(generation, str) and re.fullmatch(r"[0-9a-f]{32}", generation), "network_generation")
+    order = _read(job, "order.json")
+    require(order is not False, "network_generation")
+    if creates or "plan" in (order or {}):
+        retained = (order or {}).get("plan")
+        require(isinstance(retained, dict) and retained.get("generation") == generation, "network_generation")
+    creates = [entry for entry in creates if entry["intent"] == prefix + list(_network_args("job", generation))]
     require(len(creates) <= 1, "network_identity")
     if not creates:
         return
-    network = str(creates[0].get("stdout", "")).strip()
-    require(CID.fullmatch(network), "network_identity")
+    network = _created_network_id(creates[0])
     args = ("network", "rm", network)
     if not any(entry["intent"] == [*prefix, *args] and isinstance(entry.get("stdout"), str) and "exit_code" not in entry
                for entry in journal.values()):
         _journal_command(job, execute, now, args, now() + 5)
+
+
+def _created_network_id(entry):
+    stdout = entry.get("stdout")
+    require(isinstance(stdout, str) and len(stdout) <= 4096 and stdout.isascii()
+            and CID.fullmatch(stdout.strip()), "network_identity")
+    require(set(entry) == {"intent", "stdout"} or (
+        set(entry) == {"intent", "stdout", "exit_code", "stderr"}
+        and type(entry["exit_code"]) is int and entry["exit_code"] == 0
+        and isinstance(entry["stderr"], str) and len(entry["stderr"]) <= 4096), "network_identity")
+    return stdout.strip()
 
 
 def _retain_egress_receipt(job, record, journal, unknown, failed):
