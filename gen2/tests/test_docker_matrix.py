@@ -181,6 +181,40 @@ class Matrix(unittest.TestCase):
                     self.assertEqual(self.bytes()["docker-cli.json"], before["docker-cli.json"])   # containment resolves nothing by rewriting the CLI record
                     self.assertEqual(self.bytes()["docker.json"], before["docker.json"])
 
+    def test_containment_owns_only_the_job_network_even_before_any_container_starts(self):
+        for case in ("removed", "already removed", "create warning", "failed create", "interrupted create", "foreign only"):
+            with self.subTest(case=case):
+                self.world("docker.json", "valid")
+                generation = self.job.read("docker-plan.json")["generation"]
+                foreign, owned = "d" * 64, "b" * 64
+                self.job.write("network-job.json", {"Id": foreign})
+                prefix = [d.CLI, "--host", "unix://" + d.SOCKET, "network", "create", "--internal", "--driver", "bridge", "--subnet"]
+                self.job.write("docker.json", {role: {
+                    "intent": [*prefix, d.NETWORKS[role], "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+                               f"gen2-2e1-live-{role}-{'e' * 32}"], "stdout": foreign} for role in ("fixture", "job")})
+                self.execute.reset_mock(side_effect=True)
+                held = case in {"failed create", "interrupted create"}
+                removed = case in {"removed", "create warning"}
+                results = {"create warning": [(0, owned.encode() + b"\n", b"warning")],
+                           "failed create": [(1, b"", b"subnet conflict")],
+                           "interrupted create": [LiveProfileRefused("cli_deadline")]}
+                cli = self.cli()
+                if case != "foreign only":
+                    self.execute.side_effect = results.get(case, [(0, owned.encode() + b"\n", b""), (1, b"", b"inspect unavailable")])
+                    with self.assertRaises(LiveProfileRefused):
+                        cli.network(generation)
+                self.execute.reset_mock(side_effect=True)
+                if case == "already removed":
+                    cli._command(("network", "rm", owned))
+                    self.execute.reset_mock()
+                self.assertEqual(self.enter_contain(), "held" if held else "ok")
+                self.assertEqual(self.job.read("docker-complete.json") is None, held)
+                calls = [call.args[1][3:] for call in self.execute.call_args_list]
+                self.assertEqual(calls, [("network", "rm", owned)] if removed else [])
+                if removed or case == "already removed":
+                    removal, = (e for e in self.job.read("docker.json").values() if e["intent"][3:5] == ["network", "rm"])
+                    self.assertEqual((removal["intent"][-1], removal["stdout"]), (owned, ""))
+
     def test_before_the_attempt_transition_nothing_could_have_been_created_so_containment_ends_the_plan_fixture_by_id_and_may_publish(self):
         self.world("docker-attempt.json", "absent")
         self.put("docker.json", "absent")   # no marker, no history, no CLI record: a `backend_unsupervised` refusal

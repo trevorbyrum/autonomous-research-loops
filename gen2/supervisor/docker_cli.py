@@ -206,30 +206,14 @@ class DockerCLI:
         mutation, logs = operation not in {"wait", "inspect", "info", "logs"}, args[0] == "logs"
         seconds = {"wait": 10, "logs": 10, "stop": 10, "kill": 10}.get(operation, 5)
         bound = (4 << 20) if logs else (4096 if operation in {"create", "start", "wait"} else 65536)
-        # I/D: rehash at use; never resolve a tag or inherit Docker/proxy config.
-        require(hashlib.sha256(Path(CLI).read_bytes()).hexdigest() == CLI_SHA, "cli_pin")
-        argv = (CLI, "--host", "unix://" + SOCKET, *args)
-        key = hashlib.sha256(json.dumps(args).encode()).hexdigest()
-        journal = _read(self.job, "docker.json")   # absent after the attempt began is unknown, as is anything but an intact history
-        require(journal is not None and journal is not False and _history(journal), "journal_unknown")
-        if mutation:
-            require(key not in journal, "mutation_already_intended")
-            self.job.write("docker.json", {**journal, key: {"intent": list(argv)}})
         limit = self.now() + seconds
         deadline = self.deadline if long else limit if operation in {"logs", "stop", "kill", "rm"} else min(limit, self.deadline)
-        require(deadline > self.now(), "cli_deadline")
-        code, out, err = self.execute(self.job, argv, {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
-                                                      "DOCKER_CONFIG": str(self.job.dir / "docker-config")}, deadline, (bound, 4 << 20 if logs else 4096))
-        require(code == 0 and (logs or not err) and len(out) <= bound and len(err) <= (4 << 20 if logs else 4096), "cli_failed")
-        if mutation:
-            self.job.write("docker.json", {**journal, key: {"intent": list(argv), "stdout": out.decode("ascii")}})
-        return (out, err) if logs else out
+        return _journal_command(self.job, self.execute, self.now, args, deadline, bound, mutation=mutation, logs=logs)
 
     def network(self, generation, role="job"):
         require(role in NETWORKS, "network_role")
         require(re.fullmatch(r"[0-9a-f]{32}", generation), "network_generation")
-        network = self._command(("network", "create", "--internal", "--driver", "bridge", "--subnet", NETWORKS[role],
-                                 "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "gen2-2e1-live-" + role + "-" + generation)).strip().decode()
+        network = self._command(_network_args(role, generation)).strip().decode()
         require(CID.fullmatch(network), "network_identity")
         view = json.loads(self._command(("network", "inspect", network)))[0]
         require(view["Id"] == network and view["Internal"] and not view["EnableIPv6"] and view["Driver"] == "bridge", "network_inspect")
@@ -539,12 +523,49 @@ class DockerCLI:
             usage = "recorded"
         except LiveProfileRefused:
             usage = "refused"
+        for cid in (relay, runner):
+            self._command(("rm", cid))
+        self._command(("network", "rm", network))
         require(self.job.create("docker-complete.json", {"origin": self.plan["origin"], "refs": refs, "disposition": disposition, "usage": usage}), "backend_already_complete")   # create-only: an existing end fact is retained
         return refs
 
     def remove(self, cid, ack):
         require(ack and (self.job.read("runner-end.json") or {}).get("Id") == cid, "remove_before_ack")
         return self._command(("rm", cid))
+
+
+def _journal_command(job, execute, now, args, deadline, bound=65536, *, mutation=True, logs=False):
+    # I/D: rehash at use; never resolve a tag or inherit Docker/proxy config.
+    require(hashlib.sha256(Path(CLI).read_bytes()).hexdigest() == CLI_SHA, "cli_pin")
+    argv = (CLI, "--host", "unix://" + SOCKET, *args)
+    key = hashlib.sha256(json.dumps(args).encode()).hexdigest()
+    journal = _read(job, "docker.json")
+    require(_history(journal), "journal_unknown")
+    entry = {"intent": list(argv)}
+    if mutation:
+        require(key not in journal, "mutation_already_intended")
+        job.write("docker.json", {**journal, key: entry})
+    require(deadline > now(), "cli_deadline")
+    stderr_bound = 4 << 20 if logs else 4096
+    code, out, err = execute(job, argv, {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+                                        "DOCKER_CONFIG": str(job.dir / "docker-config")}, deadline, (bound, stderr_bound))
+    ok = code == 0 and (logs or not err) and len(out) <= bound and len(err) <= stderr_bound
+    if not ok:
+        entry["exit_code"] = code
+        if not logs:   # docker logs multiplexes container stderr, unlike the CLI diagnostics of the other commands
+            entry["stderr"] = err[:4096].decode("utf-8", "ignore")
+    # A zero-exit network create can own an ID even when its CLI warning makes the command refuse.
+    if (ok and mutation) or (code == 0 and args[:2] == ("network", "create") and len(out) <= bound):
+        entry["stdout"] = out.decode("ascii", "strict" if ok else "replace")
+    if mutation or not ok:
+        job.write("docker.json", {**journal, key: entry})
+    require(ok, "cli_failed")
+    return (out, err) if logs else out
+
+
+def _network_args(role, generation):
+    return ("network", "create", "--internal", "--driver", "bridge", "--subnet", NETWORKS[role],
+            "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated", f"gen2-2e1-live-{role}-{generation}")
 
 
 def _deadline(job):
@@ -652,7 +673,7 @@ if __name__ == "__main__":
 
 
 class ContainFailed(LiveProfileRefused):
-    """At least one journaled container could not be shown ended; `outcomes` has every attempt, the failures included."""
+    """A journaled container or job network could not be shown removed; `outcomes` records the container attempts."""
 
     def __init__(self, outcomes: list[dict]) -> None:
         super().__init__("contain_failed")
@@ -663,10 +684,10 @@ def contain_job(job, *, execute=capture, now=time.monotonic, clock=time.time) ->
     """Kill and remove every original this attempt has, from the one place both the failed child and the supervisor's deadline or cancellation
     end: the relay FIRST (the only sender; a runner that will not die must not leave it running), then the runner, the initializer and, on a
     fixture route, the protected plan's fixture (its ID from the plan: a route that owes one without it is unknown). EVERY role is attempted, kill and
-    removal independently, whatever happened to the others, and each outcome is journaled in `containment.json`. A container already gone is
-    fine. A role with no cidfile is `never_created` only if the mutation journal shows no create for it, else `created_unrecorded`. A global
+    removal independently, whatever happened to the others, and each outcome is journaled in `containment.json`. Remove the owned job network
+    once the containers are removed. A container already gone is fine. A role with no cidfile is `never_created` only if the mutation journal shows no create for it, else `created_unrecorded`. A global
     trust failure (the CLI pin) stops everything; any other failure is raised AFTER all attempts as `ContainFailed`. When every role is ended or
-    was never created and the relay's removal came within LATE_END_S of the order's deadline, the end fact `docker-complete.json` is published
+    was never created, its job network is accounted for and the relay's removal came within LATE_END_S of the order's deadline, the end fact `docker-complete.json` is published
     create-only (it cannot replace a normal one), its disposition unknown. Returns the outcomes."""
     start, wall, outcomes = now(), clock(), []
     plan, journal, attempt = _read(job, "docker-plan.json"), _read(job, "docker.json"), _read(job, "docker-attempt.json")
@@ -706,10 +727,15 @@ def contain_job(job, *, execute=capture, now=time.monotonic, clock=time.time) ->
             except (OSError, LiveProfileRefused):
                 entry[step], failed = "error", True
                 continue
-            gone = b"No such container" in err or b"is not running" in err
+            gone = b"No such container" in err or (step == "kill" and b"is not running" in err)
             entry[step] = "ok" if code == 0 else "gone" if gone else "failed"
             failed = failed or entry[step] == "failed"
         entry["at"] = now()
+    if not unknown:
+        try:
+            _contain_network(job, plan or {}, journal or {}, outcomes, execute, now)
+        except (LiveProfileRefused, OSError):
+            failed = True
     record = _read(job, "docker-cli.json")   # read after the attempts: a recovery inside them may have resolved it
     failed = failed or (record is not None and not (_identity(record) and record.get("confirmed") is True))   # an unresolved CLI (intent only, malformed, unreadable or unconfirmed) keeps the end unknown even when no original is recorded
     try:   # the monotonic instant LATE_END_S past the order's deadline, from the wall clock read at entry
@@ -727,6 +753,25 @@ def contain_job(job, *, execute=capture, now=time.monotonic, clock=time.time) ->
         job.create("docker-complete.json", {"origin": plan["origin"], "refs": [], "usage": "refused",
                                             "disposition": {"disposition": "unknown", "reason": "contained_without_collection"}})
     return outcomes
+
+
+def _contain_network(job, plan, journal, outcomes, execute, now):
+    if any(e["rm"] not in {"ok", "gone", "never_created"} for e in outcomes):
+        return
+    generation = plan.get("generation")
+    if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation):
+        return
+    prefix = [CLI, "--host", "unix://" + SOCKET]
+    creates = [entry for entry in journal.values() if entry["intent"] == prefix + list(_network_args("job", generation))]
+    require(len(creates) <= 1, "network_identity")
+    if not creates:
+        return
+    network = str(creates[0].get("stdout", "")).strip()
+    require(CID.fullmatch(network), "network_identity")
+    args = ("network", "rm", network)
+    if not any(entry["intent"] == [*prefix, *args] and isinstance(entry.get("stdout"), str) and "exit_code" not in entry
+               for entry in journal.values()):
+        _journal_command(job, execute, now, args, now() + 5)
 
 
 def _retain_egress_receipt(job, record, journal, unknown, failed):

@@ -42,10 +42,17 @@ def transport(root):
                          "example-egress": {"NetworkID": EGRESS, "EndpointID": "", "IPAddress": "", "GlobalIPv6Address": ""}} if role == "relay" else {})
             return 0, json.dumps([{"Id": args[1], "Image": IMAGE, "Config": {"Image": IMAGE}, "HostConfig": {},
                                   "State": {"ExitCode": 0}, "NetworkSettings": {"Networks": networks}}]).encode(), b""
-        if args[:2] == ("network", "inspect") or list(args[:2]) == ["network", "inspect"]:
-            view = ({"Id": EGRESS, "Name": "example-egress", "Internal": False, "Containers": {}, "Driver": "bridge", "Scope": "local",
+        if args[:2] == ("network", "create"):
+            return 0, NET.encode() + b"\n", b""
+        if args == ("network", "inspect", NET):
+            view = {"Id": NET, "Name": "gen2-2e1-live-job-" + target.read("docker-plan.json")["generation"],
+                    "Internal": True, "EnableIPv6": False, "Driver": "bridge", "IPAM": {"Config": [{"Subnet": "172.31.254.0/29"}]},
+                    "Containers": {"2" * 64: {}} if "relay" in ids else {}}
+            return 0, json.dumps([view]).encode(), b""
+        if args == ("network", "inspect", EGRESS):
+            view = {"Id": EGRESS, "Name": "example-egress", "Internal": False, "Containers": {}, "Driver": "bridge", "Scope": "local",
                      "EnableIPv4": True, "EnableIPv6": False, "IPAM": {"Config": [{"Subnet": "192.0.2.0/29", "Gateway": "192.0.2.1"}]},
-                     "Options": {"com.docker.network.bridge.gateway_mode_ipv4": "nat"}} if args[2] == EGRESS else {"Id": NET, "Containers": {"2" * 64: {}}})
+                     "Options": {"com.docker.network.bridge.gateway_mode_ipv4": "nat"}}
             return 0, json.dumps([view]).encode(), b""
         return 0, b"", b""   # kill, rm, stop
     return run
@@ -105,7 +112,6 @@ def main(argv):
             mock.patch.object(docker_cli, "CLI_SHA", FAKE_SHA), \
             mock.patch.object(docker_cli.Path, "read_bytes", lambda path, real=Path.read_bytes: b"fake" if str(path) == docker_cli.CLI else real(path)), \
             mock.patch.object(docker_cli, "free_space"), mock.patch.object(docker_cli, "DockerCLI", build), \
-            mock.patch.object(real, "network", lambda self, g: job.write("network-job.json", {"Id": NET, "Name": "gen2-2e1-live-job-" + g}) or NET), \
             mock.patch.object(real, "runtime"), mock.patch.object(real, "endpoint"), mock.patch.object(real, "drain"), \
             mock.patch.object(real, "start", started), \
             mock.patch.object(real, "logs", lambda self, *a, **k: (FAILED if rejected else b"events", b"diagnostics")), \
