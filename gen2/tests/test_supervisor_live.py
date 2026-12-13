@@ -801,18 +801,23 @@ class ContainedEnd(LiveWorld):
 
     def test_forced_end_combination(self):
         causes = ("cancellation", "timeout", "vanished with members", "vanished empty")
-        outcomes = ("confirmed", "failed", "late")
+        outcomes = ("confirmed", "failed", "late", "network failed")
         for restarted, cause, outcome in product((False, True), causes, outcomes):
             with self.subTest(restarted=restarted, cause=cause, containment=outcome):
                 self.tearDown()
                 self.setUp()
                 first, job = self.hung()
+                generation = job.read("docker-plan.json")["generation"]
+                job.write("docker.json", {"create": {"intent": [docker_cli.CLI, "--host", "unix://" + docker_cli.SOCKET,
+                    "network", "create", "--internal", "--driver", "bridge", "--subnet", "172.31.254.0/29", "--opt",
+                    "com.docker.network.bridge.gateway_mode_ipv4=isolated", "gen2-2e1-live-job-" + generation],
+                    "stdout": child.NET + "\n"}})
                 supervisor = self.enter_unknown() if restarted else first
                 vanished = cause.startswith("vanished")
                 if vanished:
-                    child = first._children[job.handle]
-                    child.kill()
-                    child.wait(timeout=5)
+                    launcher = first._children[job.handle]
+                    launcher.kill()
+                    launcher.wait(timeout=5)
                     if cause == "vanished empty":
                         self.assertEqual(self.end_every_process(), [])
                     self.assertEqual(job.lookup()["verdict"], "vanished")
@@ -827,19 +832,26 @@ class ContainedEnd(LiveWorld):
                 crossing = restarted and cause == "timeout"
                 if cause == "timeout" and not crossing:
                     self.clock.set(AFTER_DEADLINE)
-                calls = self.contain(job, execute=lambda argv: (1, b"", b"error") if outcome == "failed" and argv[0] == "rm" else (0, b"", b""),
+                network_rm = ("network", "rm", child.NET)
+                def execute(argv):
+                    if (outcome == "failed" and argv[0] == "rm") or (outcome == "network failed" and argv == network_rm):
+                        return 1, b"", b"removal failed"
+                    return 0, b"", b""
+                calls = self.contain(job, execute=execute,
                                      seconds_after_deadline=100 if outcome == "late" else 1)
                 with unittest.mock.patch.object(supervisor, "_status", side_effect=status_at_deadline if crossing else status):
                     LiveStart.drive(self, supervisor)
-                self.assertEqual(calls, [("kill", self.FIXTURE), ("rm", "-f", self.FIXTURE)])
+                self.assertEqual(calls, [("kill", self.FIXTURE), ("rm", "-f", self.FIXTURE)]
+                                 + ([] if outcome == "failed" else [network_rm]))
                 saved = self.journal()["collected"]
                 self.assertEqual(saved["observation"]["termination"]["reason"], "reconciliation" if vanished else cause)
+                removal_failed = outcome in ("failed", "network failed")
                 self.assertEqual(saved["observation"]["descendants"]["handling"],
-                                 "unconfirmed" if outcome == "failed" else ("none_found" if cause == "vanished empty" else "terminated"))
+                                 "unconfirmed" if removal_failed else ("none_found" if cause == "vanished empty" else "terminated"))
                 self.assertEqual(job.read("containment.json")["late"], outcome == "late")
                 self.assertEqual(job.read("docker-complete.json") is not None, outcome == "confirmed")
                 terminal = ("cancelled" if cause == "cancellation" else "failed") if outcome == "confirmed" else None
-                unknown = restarted or vanished or outcome == "failed"
+                unknown = restarted or vanished or removal_failed
                 incident = None if terminal else ("outcome_unknown_unresolved" if unknown else "backend_end_unconfirmed")
                 results = self.assert_end(terminal, incident)
                 if terminal:
@@ -990,6 +1002,9 @@ class CollectionRefusal(RealRoute):
             return supervisor, job
         self.assertEqual(job.read("exit.json")["code"], 2)   # the child failed because the backend refused, through the production agent error path
         self.assertIn("the live backend refused: collection_absent", (job.dir / "executor.log").read_text())
+        self.assertEqual(self.calls()[-7:], [(op, *flags, role * 64) for role in "231"
+                                           for op, flags in (("kill", ()), ("rm", ("-f",)))]
+                         + [("network", "rm", child.NET)])
         return supervisor, job
 
     def calls(self):
