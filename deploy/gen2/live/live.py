@@ -38,7 +38,7 @@ def model_catalog(offline):
 def relay_config(view):
     """No address operand: nginx looks the fixed name up once, at relay start; the relay image's own CA bundle verifies it (N10 revision 3)."""
     base = pinned(view["fixture_relay"], RELAY_SHA)
-    base = base.replace("client_max_body_size 1m;", "client_max_body_size 128k;\n"
+    base = base.replace("client_max_body_size 1m;", "client_max_body_size 1m;\n"
                         "    limit_req_zone $binary_remote_addr zone=model:1m rate=1r/m;\n"
                         "    limit_req_status 429;")
     base = base.replace("proxy_pass http://172.31.252.3:8081/v1/responses;",

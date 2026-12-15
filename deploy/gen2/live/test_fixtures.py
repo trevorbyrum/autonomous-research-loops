@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from deploy.gen2.live import build, fixture, initialize, qualify, runner, q_net
+from deploy.gen2.live import build, fixture, initialize, live, qualify, runner, q_net
 
 CONTINUATION = dict(type="custom_tool_call_output", call_id="call_2e1", output=[
     dict(type="input_text", text="Script completed\nWall time 1.0 seconds\nOutput:\n"),
@@ -339,6 +339,66 @@ class Fixtures(unittest.TestCase):
         with patch.object(runner, "read_file", side_effect=[b"Judge the input", b'{"topic":"fixture"}']) as read:
             self.assertIn('{"topic":"fixture"}', runner.work_prompt(7))
             self.assertEqual([call.args[1] for call in read.call_args_list], ["prompt.md", "input.json"])
+
+    def test_runner_execs_with_seekable_stdin_and_no_prompt_argument(self):
+        from hashlib import sha256
+
+        prompt, task = 'Read "qué".\n'.encode(), '{"text":"雪\\n"}\n'.encode()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("seed", "home", "inputs"):
+                (root / name).mkdir(mode=0o700)
+            pins = {}
+            for name in runner.PINS:
+                data = b"fixture seed " + name.encode()
+                path = root / "seed" / name
+                path.write_bytes(data)
+                path.chmod(0o400)
+                pins[name] = {sha256(data).hexdigest()}
+            for name, data in (("prompt.md", prompt), ("input.json", task)):
+                path = root / "inputs" / name
+                path.write_bytes(data)
+                path.chmod(0o400)
+            tempfile_factory = tempfile.TemporaryFile
+            def duplicate(fd, target, *, inheritable):
+                self.assertEqual((target, inheritable), (0, True))
+                self.assertFalse(os.get_inheritable(fd))
+                self.assertEqual(os.lseek(fd, 0, os.SEEK_CUR), 0)
+                self.assertEqual(os.read(fd, 4096), prompt + b"\n\nInput JSON:\n" + task)
+
+            with (patch.object(runner, "PINS", pins), patch.object(runner.sys, "argv", ["runner"]),
+                  patch.dict(runner.os.environ, {"GEN2_INVOCATION_ID": "fixture-invocation"}, clear=True),
+                  patch.object(runner.os, "mkdir"),
+                  patch.object(runner.tempfile, "TemporaryFile", side_effect=lambda **_: tempfile_factory(dir=root)),
+                  patch.object(runner.os, "dup2", side_effect=duplicate) as dup,
+                  patch.object(runner.os, "execve") as exe):
+                runner.launch(root / "seed", root / "home", root / "inputs")
+                dup.assert_called_once()
+                exe.assert_called_once()
+                binary, argv, env = exe.call_args.args
+                self.assertEqual(binary, "/usr/local/bin/codex")
+                self.assertEqual(argv[-4:], ["--output-last-message", "/out/judgment.json", "--", "-"])
+                self.assertEqual(env["CODEX_HOME"], "/auth/codex")
+                self.assertNotIn("OPENAI_API_KEY", env)
+
+    def test_topic_body_budget_includes_every_pinned_prompt_and_outer_escaping(self):
+        from hashlib import sha256
+        from gen2.core import canonical
+
+        deploy = Path(__file__).parent
+        self.assertIn(sha256(live.runner_config((deploy / "runner-config.toml").read_bytes())).hexdigest(), runner.PINS["config.toml"])
+        self.assertIn(sha256(live.model_catalog((deploy / "fixtures/catalog/models.json").read_bytes())).hexdigest(), runner.PINS["models.json"])
+        envelope = 49_461  # measured on the pinned tool-less CLI; native replay owns environment drift
+        for name in ("research_pass.scope", "research_pass.research", "verification.verify",
+                     "checkpoint.challenge", "checkpoint.review"):
+            size = (256 if name.endswith(".scope") else 480) << 10
+            prompt = (deploy.parents[2] / "gen2" / "prompts" / (name + ".md")).read_bytes()
+            escaped = len(json.dumps((prompt + b"\n\nInput JSON:\n").decode(), ensure_ascii=False).encode())
+            self.assertLessEqual(envelope + escaped + 2 * size, 1 << 20)
+            text = canonical.canonical_bytes({"q": "\\" * ((size - 8) // 2), "é": "雪\x00"})
+            encoded = json.dumps(text.decode(), ensure_ascii=False).encode()
+            self.assertEqual(json.loads(encoded).encode(), text)
+            self.assertLessEqual(len(encoded), 2 * len(text) + 2)
 
     def test_two_sends_and_rejected_branch(self):
         request = q_net.model_request("a" * 32)

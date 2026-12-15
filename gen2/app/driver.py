@@ -18,7 +18,7 @@ from typing import Callable, Mapping, Protocol, Sequence
 
 from gen2.app import workflow
 from gen2.app.workflow import Advance, Done, Issue, Job, Step, Stop, Wait
-from gen2.core import canonical
+from gen2.core import canonical, instants
 from gen2.core.evidence_media import evidence_name
 from gen2.exec import orders
 from gen2.exec.common import Refused
@@ -85,15 +85,57 @@ class Driver:
             raise Refused(f"config bundle {self.bundle_hash} is not recorded")
         return bundle
 
-    def _order(self, step: Step, digest: str, directory: str = ""):
+    def _order(self, step: Step, digest: str, directory: str = "", *, retry_of: str | None = None):
         """The one identity of a step: its kind, purpose and ordinal within its phase context (build_order hashes the ordinal as text, so
         the context rides in it). Job lookup, outcome lookup, input assembly and submission all come through here."""
         ordinal = f"{step.context}#{step.ordinal}" if step.context else step.ordinal
+        if retry_of:
+            ordinal = f"{ordinal}:retry:{retry_of}"
         return orders.build_order(bundle=self._bundle(), bundle_hash=self.bundle_hash, kind=step.kind, purpose=step.purpose, topic_id=self.topic_id,
                                   ordinal=ordinal, now=self.clock(), directory=directory, input_digest=digest)
 
+    def _retry_requested(self, base: str) -> bool:
+        if (not self.live or not self.valid_until or self.last_topic.get("paused_at") or self.last_topic.get("holds")
+                or instants.walk_permission(instants.utc_instant_ns(self.valid_until), int(self.clock().timestamp() * 10**9))):
+            return False
+        return any(lane["last_invocation_id"] == base and lane["state"] == "failed" and lane["requeue_hold"] is None
+                   and lane["requeue"] == {"attempt": 2, "requested_by": "operator", "claimed_by": None}
+                   for lane in self.last_topic.get("lanes", ()))
+
+    def _effective(self, step: Step, *, issue: bool = False) -> tuple[str, str | None]:
+        base = self._order(step, "").invocation_id
+        if (step.kind, step.purpose) not in workflow.MODEL:
+            return base, None
+        supervisor = self.station.supervisor
+        original = supervisor.job(base).read("order.json")
+        successor = self._order(step, "", retry_of=base).invocation_id
+        prepared = supervisor.job(successor).read("order.json")
+        if original is None and prepared is not None:
+            raise Refused("replacement has no original order")
+        if original is None or (prepared is None and not (issue and self._retry_requested(base))):
+            return base, None
+        if any(order.get("retry_of") == base and order["invocation_id"] != successor
+               for order in supervisor_jobs.orders(Path(supervisor.jobs_root))):
+            raise Refused("competing replacement order")
+        purpose = f"{step.kind}/{step.purpose}"
+        pins = {"kind": step.kind, "topic_id": self.topic_id, "config_bundle_hash": self.bundle_hash}
+        context = {"GEN2_STEP": f"{purpose}#{step.ordinal}", "GEN2_CONTEXT": step.context, "GEN2_PURPOSE": purpose}
+        if original.get("invocation_id") != base or any(original.get(k) != v for k, v in pins.items()) or any(
+                original.get("env", {}).get(k) != v for k, v in context.items()):
+            raise Refused("original order does not match the current step")
+        if prepared is not None:
+            if (prepared.get("retry_of") != base or prepared.get("invocation_id") != successor
+                    or any(prepared.get(k) != v for k, v in pins.items())
+                    or any(prepared.get("env", {}).get(k) != v for k, v in context.items())
+                    or not supervisor.current_live_order(original) or not supervisor.current_live_order(prepared)):
+                raise Refused("replacement order does not match the current step")
+            return successor, base
+        if supervisor.retryable_end(original, self.admission(self.last_topic)):
+            return successor, base
+        return base, None
+
     def invocation_id(self, step: Step) -> str:
-        return self._order(step, "").invocation_id
+        return self._effective(step)[0]
 
     def outcome(self, step: Step) -> dict | None:
         journal = self.station.supervisor.job(self.invocation_id(step)).read("journal.json") or {}
@@ -103,7 +145,7 @@ class Driver:
 
     def get(self, step: Step, default=None):
         """The step's job from the supervisor's journal: never started, live, held (an open incident), failed or committed."""
-        job = self.station.supervisor.job(self.invocation_id(step))
+        job = self.station.supervisor.job(self._effective(step, issue=True)[0])
         if job.read("order.json") is None:
             return default
         journal = job.read("journal.json") or {}
@@ -222,7 +264,9 @@ class Driver:
             raise Refused(f"no kit is installed for {step.kind}/{step.purpose}")
         entry = orders.executor_entry(self._bundle(), step.kind, step.purpose)
         prompt = orders.mounted_prompt(self.prompt_dir, entry)
-        invocation = self.invocation_id(step)
+        invocation, retry_of = self._effective(step, issue=True)
+        if (step.kind, step.purpose) in workflow.MODEL and self.station.supervisor.job(invocation).read("order.json") is not None:
+            return "live_not_authorized"  # the permission may have expired since planning; never rewrite the original
         revision = ((topic.get("review") or {}).get("dossier") or {}).get("revision")
         request = {"topic_id": self.topic_id, "families": list(kit.families), **({"dossier_revision": revision} if "dossiers" in kit.families and revision else {})}
         records = self.station.router.topic_records(request)["records"] if kit.families else {}
@@ -238,15 +282,17 @@ class Driver:
         document = orders.work_input(kind=step.kind, purpose=step.purpose, invocation_id=invocation, topic_id=self.topic_id, admission=admission,
                                      entry=entry, view=view, truncation=truncation)
         digest = orders.write_inputs(directory, entry=entry, prompt=prompt, document=document)
-        spec = self._order(step, digest, str(directory))   # prepare() accepts a job directory that already holds the inputs
+        spec = self._order(step, digest, str(directory), retry_of=retry_of)   # prepare() accepts a job directory that already holds the inputs
         live_order = self.live and (step.kind, step.purpose) in workflow.MODEL   # only a model purpose is a live order
-        order = WorkOrder(invocation_id=spec.invocation_id, kind=spec.kind, topic_id=spec.topic_id,
+        order = WorkOrder(invocation_id=spec.invocation_id, kind=spec.kind, topic_id=spec.topic_id, retry_of=retry_of,
                           requested_by_invocation_id=self.invocation_id(proposer) if proposer is not None else None,
                           config_bundle_hash=spec.config_bundle_hash, deadline_at=spec.deadline_at, lease_expires_at=spec.lease_expires_at,
                           env={**spec.env, "GEN2_CONTEXT": step.context, "GEN2_STEP": f"{step.kind}/{step.purpose}#{step.ordinal}",
                                **(self.discovery_env if step.kind == "discovery" else {}),
                                **(self.live_env if live_order else {})},
                           command=(spec.command[0], "-m", self.discovery_module if step.kind == "discovery" else self.child_module, str(directory)))
+        if retry_of and not self._retry_requested(retry_of):
+            return "live_not_authorized"
         return self.station.supervisor.submit(order, live=live_order, valid_until=self.valid_until if live_order else None)
 
     def tick(self) -> workflow.Action:

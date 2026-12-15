@@ -39,6 +39,10 @@ Leave `search_proposals` empty. Then:
 
 ## Rules
 
+Start with one focused, one-page proposal per claim. Add another proposal only when a distinct counterexample or
+explanation needs its own search. In pass 2 keep the judgments concise and describe missing, partial or capped coverage
+in the affected summaries. Keep conclusions unresolved when the retained searches do not support a resolution.
+
 1. Write no hashes, versions, record ids or timestamps. The system adds them.
 2. Do not state what was searched beyond citing `proposal_id`s.
 3. Prefer `unknown` to a guess. An open question is a correct answer.

@@ -255,7 +255,7 @@ JOURNAL_FIELDS = {
     "recoveries": (False, _list(_of({"incident": (True, _of(INCIDENT)), "outcome": (True, _any)}))),
     "grant": (False, _of({k: (True, _any) for k in ("capability_id", "invocation_id", "topic_id", "admission", "config_bundle_hash")}
                           | {"lease": (True, _of({"lease_id": (True, _any), "generation": (True, _any)}))})),
-    "dispatch": (False, _of({"admission_ref": (True, _any), "run_id": (True, _any), "attempt": (True, _any), "recorded": (False, lambda v: isinstance(v, bool))})),
+    "dispatch": (False, _of({"admission_ref": (True, _any), "run_id": (True, _any), "attempt": (True, _any), "recorded": (False, lambda v: isinstance(v, bool)), "current_end": (False, lambda v: isinstance(v, bool))})),
     "unresolved": (False, _of({"episode": (True, _any), "since": (True, _instant)})), "outage": (False, _of({"since": (True, _instant)})),
     "budgets": (False, lambda v: _obj(v) and all(_count(n) for n in v.values())),  # an object of retry counters, each incremented by _spend
     "revision": (False, _count), "settled": (False, _opt(_text)), "unlaunched": (False, lambda v: isinstance(v, bool)),

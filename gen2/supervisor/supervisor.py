@@ -180,6 +180,29 @@ class Supervisor:
     def job(self, invocation_id: str) -> jobs.Job:
         return jobs.Job(self.jobs_root, "job-" + invocation_id)
 
+    def current_live_order(self, order: Mapping) -> bool:
+        """The protected plan still belongs to the same qualified deployment."""
+        return bool(order.get("live") and self.dispatch is not None and self.dispatch.qualified
+                    and self.dispatch.plan(order) == order.get("plan"))
+
+    def retryable_end(self, order: Mapping, admission: Mapping) -> bool:
+        """One current, confirmed failure with no unknown episode or rejection."""
+        job = self.job(order["invocation_id"])
+        journal = self._journal(job)
+        if journal.get("settled") != "failed" or any(journal.get(k) for k in
+                ("unlaunched", "incident", "exhausted", "unresolved", "recovering", "recoveries")):
+            return False
+        dispatch, grant = journal.get("dispatch", {}), journal.get("grant", {})
+        if not (dispatch.get("recorded") is True and dispatch.get("current_end") is True
+                and grant.get("admission") == admission and self.current_live_order(order)):
+            return False
+        complete = authenticated_end(job, order["plan"], journal.get("collected"))
+        if (not complete or complete["disposition"].get("disposition") not in ("transport_failed", "unknown")
+                or job.read("identity.json") is None):
+            return False
+        status = self.control.invocation_status({"capability_id": grant["capability_id"], "invocation_id": order["invocation_id"]})
+        return status.get("state") == "failed" and status.get("unknown_episode") == 0 and not status.get("topic_paused")
+
     def prepare(self, order: WorkOrder, *, live: bool = False) -> None:
         """Make the order durable under its job handle (the claim is sent from
         the stored order, so a restart re-sends the same claim, L-8). An order
@@ -1012,7 +1035,7 @@ class Supervisor:
         if reply.get("status") not in ("recorded", "replayed"):
             self._incident(job, journal, "dispatch_result_unrecorded", reason=reply.get("reason"))
             raise Waiting("stalled")
-        dispatch["recorded"] = True
+        dispatch.update(recorded=True, current_end=reply.get("trial_stopped") is False)
         self._save(job, journal)
 
     def _await_identity(self, job: jobs.Job, grace: float) -> dict:

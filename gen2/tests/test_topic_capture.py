@@ -39,7 +39,7 @@ class CaptureTest(RecordCase):
 
     def test_groups_and_order(self):
         snap = self.snap()
-        self.assertEqual({t.name for t in snap.tables}, set('''queue_entries contract_revisions facets obligations invocations
+        self.assertEqual({t.name for t in snap.tables}, set('''queue_entries contract_revisions facets obligations invocations retries
             leases search_observations retrieval_events screening_assessments claims semantic_assessments source_lifecycle
             registry_dispositions branch_windows obligation_assessments amendment_impacts claim_source_links
             verification_receipts source_artifacts source_acquisitions source_extractions detailed_check_records holds

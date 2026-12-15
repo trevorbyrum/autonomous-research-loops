@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from gen2.core import canonical
 
-TOPIC_TABLES = """queue_entries contract_revisions facets obligations invocations
+TOPIC_TABLES = """queue_entries contract_revisions facets obligations invocations retries
 leases search_observations retrieval_events screening_assessments claims
 semantic_assessments source_lifecycle registry_dispositions branch_windows
 obligation_assessments amendment_impacts claim_source_links verification_receipts
