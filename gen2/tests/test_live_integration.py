@@ -18,12 +18,14 @@ from unittest.mock import patch
 from pathlib import Path
 
 from gen2 import accounting
+from gen2.app.workflow import shown_text
 from gen2.core import canonical
 from gen2.core.control import ControlUnavailable
 from gen2.core.instants import utc_instant_ns, utc_now
 from gen2.router import material
 from gen2.router.accounting import convert_inventory
 from gen2.supervisor import jobs
+from gen2.supervisor.supervisor import ControlFailure
 from gen2.tests import offline_run
 from gen2.tests.offline_run import Offline
 from gen2.tests.test_supervisor_live import MANIFEST, record_doc
@@ -76,6 +78,9 @@ class LiveFixtureRoute(unittest.TestCase):
         self.assertEqual({i["origin"]["route"] for i in intents}, {"fixture"})             # a fixture run can never present a real route
         self.assertEqual({(r["charge_minor_units"], r["response"]["charge_state"]) for r in results}, {(400, "worst_case")})   # unknown cost: U, and the walk continued (DEBT-052)
         self.assertEqual(run.topic()["status"], "completed_with_qualified_conclusions")
+        stored, = run.records("dossiers")
+        self.assertEqual(stored["document"]["excused_research_attempts"], [])
+        self.assertEqual(run.topic()["review"]["dossier"]["excused_research_attempts"], [])
 
     def test_refused_fixture_judgment_has_a_confirmed_failed_end_and_worst_case_charge(self):
         """Local oracle for the native fixture seam; this does not run the dedicated endpoint."""
@@ -222,6 +227,14 @@ class OperatorReplacement(unittest.TestCase):
                 self.assertEqual(child["env"]["GEN2_STEP"], step)
                 self.assert_accounting(run, original, 1, 1, 1, 6)
                 self.assert_accounting(run, successor, 1, 1, 1, 6)
+                if step.startswith("research_pass/"):
+                    stored, = run.records("dossiers")
+                    excused = [{"invocation_id": original, "state": "ineligible", "reason": "invocation failed or cancelled"}]
+                    self.assertEqual(stored["document"]["excused_research_attempts"], excused)
+                    self.assertEqual(canonical.content_hash(stored["document"]), stored["content_hash"])
+                    shown = run.topic()["review"]
+                    self.assertEqual(shown["dossier"]["excused_research_attempts"], excused)
+                    self.assertIn(f"research attempt {original}: ineligible (invocation failed or cancelled)", shown_text(shown))
                 if step == "research_pass/scope#1":
                     # Repeat the reviewer's detached mutation without touching the retained audit.
                     topic = run.topic()["topic_id"]
@@ -304,6 +317,79 @@ class OperatorReplacement(unittest.TestCase):
         self.assertEqual(len(run.records("invocations")), 1)
         self.assert_accounting(run, original, 1, 1, 1, 6)
         self.assertEqual(sum(self.launches.values()), 1)
+
+    def prepared_replacement(self):
+        run, original = self.fixture()
+        self.requeue(run, original)
+        supervisor = run.composition.station.supervisor
+        with patch.object(supervisor, "advance", return_value="running"):
+            self.assertEqual(run.tick()["action"], "issue")
+        successor, = self.replacements(run, original)
+        self.assertIsNone(run.records("retries")[0]["retry_invocation_id"])
+        return run, original, supervisor.job(successor["invocation_id"])
+
+    def test_recovery_reports_a_bad_entry_without_containing_the_healthy_replacement(self):
+        run, original, job = self.prepared_replacement()
+        stray = job.dir.parent / "unrelated"
+        stray.write_text("unreadable as an order")
+        order = job.read("order.json")
+        with self.assertRaises(ControlFailure) as raised:
+            run.engine.call(lambda station: station.supervisor.recover())
+        self.assertEqual(raised.exception.outcomes["unrelated"], "corrupt_job_state")
+        self.assertEqual(raised.exception.outcomes[order["invocation_id"]], "live_not_authorized")
+        def retained_files():
+            return {path: path.read_bytes() for path in job.dir.rglob("*") if path.is_file()}
+        before = retained_files()
+        self.assertEqual(run.tick()["code"], "replacement_ambiguous")
+        self.assertEqual(retained_files(), before)
+        self.assertEqual(job.read("order.json"), order)
+        self.assertIsNone(job.read("journal.json"))
+        self.assertIsNone(job.read(jobs.CONTAINED))
+        self.assertIsNone(run.records("retries")[0]["retry_invocation_id"])
+        self.assert_accounting(run, order["invocation_id"], 0, 0, 0, 0)
+        stray.unlink()
+        for _ in range(80):
+            self.assertEqual(run.tick()["action"], "advance")
+            if (job.read("journal.json") or {}).get("settled"):
+                break
+            time.sleep(.05)
+        self.assertEqual(job.read("journal.json")["settled"], "committed")
+        self.assert_accounting(run, original, 1, 1, 1, 6)
+        self.assert_accounting(run, order["invocation_id"], 1, 1, 1, 6)
+
+    def test_claim_status_read_uses_the_outage_budget_without_refunding_it(self):
+        run, _, job = self.prepared_replacement()
+        iid = job.read("order.json")["invocation_id"]
+
+        def check(station):
+            supervisor = station.supervisor
+            def advance():
+                return supervisor.advance(iid, valid_until=offline_run.walk_expiry())
+            budget = supervisor._policy(job).router_attempts
+            status = supervisor.control.status
+            def held(request):
+                reply = status(request)
+                reply["topics"][0]["holds"] = [{"hold_id": "fixture-hold"}]
+                return reply
+            with (patch.object(supervisor.control, "status", side_effect=held),
+                  patch.object(supervisor.control, "claim") as claim):
+                self.assertEqual(advance(), "step_failed")
+                claim.assert_not_called()
+            with patch.object(supervisor.control, "status", side_effect=ControlUnavailable("status outage")):
+                self.assertEqual(advance(), "router_unavailable")
+                self.assertEqual(job.read("journal.json")["budgets"]["router"], 1)
+            with patch.object(supervisor.control, "claim", side_effect=ControlUnavailable("claim outage")):
+                self.assertEqual(advance(), "router_unavailable")
+                self.assertEqual(job.read("journal.json")["budgets"]["router"], 2)
+            with patch.object(supervisor.control, "status", side_effect=ControlUnavailable("status outage")) as read:
+                self.assertEqual([advance() for _ in range(2, budget)], ["router_unavailable"] * (budget - 2))
+                self.assertEqual(advance(), "stalled")
+                self.assertEqual(job.read("journal.json")["incident"]["kind"], "router_unreachable")
+                self.assertEqual(advance(), "stalled")
+                self.assertEqual(read.call_count, budget - 1)
+        run.engine.call(check)
+        self.assertIsNone(run.records("retries")[0]["retry_invocation_id"])
+        self.assert_accounting(run, iid, 0, 0, 0, 0)
 
     def test_two_walkers_share_one_replacement_start_and_charge(self):
         run, original = self.fixture()

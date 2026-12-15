@@ -327,18 +327,21 @@ def _capture_reason(inventory: Inventory) -> str | None:
         return "legacy historical capture unknown"
     if any(o.unbound for o in inventory.observations):
         return "discovery attribution missing"
-    # Proposal-only work owes no discovery until a plan commits.
     if any((p.kind in ("research_pass", "discovery", "delegate") or p.search_plan is not None)
-           and not (p.capture_mode and p.kind == "research_pass" and p.state in ("failed", "cancelled")
-                    and p.search_plan is None and not _descendants(p, inventory)
-                    and not any(o.invocation_id == p.invocation_id for o in inventory.observations))
-           and not _accounted(p, inventory) for p in inventory.passes):
+           and not _excused_proposal(p, inventory) and not _accounted(p, inventory) for p in inventory.passes):
         return "invocation capture missing"
     if any(not _captured(o, inventory) for o in inventory.observations):
         return "capture partial or unknown"
     if any(r.observation_id not in {o.observation_id for o in inventory.observations} for r in inventory.retrievals):
         return "retrieval observation missing"
     return None
+
+
+def _excused_proposal(p: Pass, inventory: Inventory) -> bool:
+    """Proposal-only work owes no discovery until a plan commits."""
+    return (inventory.history == "native" and p.capture_mode and p.kind == "research_pass" and p.state in ("failed", "cancelled")
+            and p.search_plan is None and not _descendants(p, inventory)
+            and not any(o.invocation_id == p.invocation_id for o in inventory.observations))
 
 
 def _accounted(p: Pass, inventory: Inventory) -> bool:
@@ -532,6 +535,10 @@ def window_standings(inventory: Inventory) -> tuple[WindowStanding, ...]:
     return tuple(WindowStanding(p.invocation_id, "eligible", "completed distinct search")
                  if p.invocation_id in eligible else _excluded_window(p, inventory)
                  for p in inventory.passes if p.kind == "research_pass")
+
+
+def excused_research_attempts(inventory: Inventory) -> tuple[WindowStanding, ...]:
+    return tuple(_excluded_window(p, inventory) for p in inventory.passes if _excused_proposal(p, inventory))
 
 
 def candidate_units(inventory: Inventory) -> CandidateUnits:

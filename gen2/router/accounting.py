@@ -152,6 +152,7 @@ class Accounting:
                "dossier_revision": 1 + max((r["dossier_revision"] for r in records(inputs.raw, "dossiers")), default=0),
                "evaluator_version": material.EVALUATOR, "history": history, "input_hash": inputs.input_hash,
                "material_digest": material.digest(inputs.raw, history),
+               "excused_research_attempts": dossier.encode(a.excused_research_attempts(inputs.coverage.inventory)),
                "result": dossier.encode(result)}
         boundary.require_schema(self._core._schemas, doc, "dossier-v2.schema.json", "payload_invalid")
         return {"document": doc, "content_hash": canonical.content_hash(doc)}

@@ -39,5 +39,6 @@ def present(records: Mapping[str, Sequence[Mapping]], read: Read, *, dossier_rev
                and (r["subject_revision"], r["subject_hash"]) == (dossier_revision, dossier["content_hash"])]
     result = dossier["document"]["result"]
     return {"dossier": {"revision": dossier_revision, "content_hash": dossier["content_hash"], "state": result["state"],
+                        "excused_research_attempts": dossier["document"].get("excused_research_attempts", []),
                         "gates": [{"gate": g["gate"], "state": g["state"]} for g in result["gates"]]},
             "reviews": assessments(reviews, read), "approvable": bool(reviews)}

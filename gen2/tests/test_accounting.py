@@ -77,6 +77,7 @@ class AccountingTest(unittest.TestCase):
             inv = replace(complete_search, passes=(*complete_search.passes, replace(proposal, state=state)))
             self.assertEqual(a.candidate_units(inv).retrieved_records.value, 1)
             self.assertEqual(a.window_standings(inv)[-1], a.WindowStanding("proposal", "ineligible", "invocation failed or cancelled"))
+            self.assertEqual(a.excused_research_attempts(inv), (a.window_standings(inv)[-1],))
             self.assertEqual(a.saturation_passes(inv), ("p",))
         for unsafe in (replace(proposal, capture_mode=False), replace(proposal, kind="delegate"),
                        replace(proposal, kind="discovery"), replace(proposal, state="running"),
@@ -88,6 +89,11 @@ class AccountingTest(unittest.TestCase):
             units = a.candidate_units(replace(inv, observations=(*inv.observations, obs)))
             self.assertIsNone(units.retrieved_records.value)
             self.assertEqual(units.retrieved_records.known_ids, {"r"})
+        observed = replace(complete_search.observations[0], invocation_id=proposal.invocation_id)
+        own = replace(complete_search, passes=(proposal,), observations=(observed,))
+        retained = a.candidate_units(own).retrieved_records
+        self.assertEqual((retained.value, retained.known_ids), (None, {"r"}))
+        self.assertEqual(a.excused_research_attempts(own), ())
         descendant = replace(direct, invocation_id="child", completeness="complete", page_outcome="exhausted", result_count=0)
         child = a.Pass("child", "delegate", "committed", "proposal")
         self.assertIsNone(a.candidate_units(replace(inv, passes=(*inv.passes, child),

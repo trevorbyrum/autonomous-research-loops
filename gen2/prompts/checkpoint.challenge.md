@@ -39,9 +39,9 @@ Leave `search_proposals` empty. Then:
 
 ## Rules
 
-In pass 1, aim for one page per claim and use more space where the evidence needs it. Add another proposal only when a
-distinct counterexample or explanation needs its own search. In pass 2, keep judgments concise, describe missing, partial
-or capped coverage in the affected summaries, and use `unknown` when the retained evidence is inadequate.
+In pass 1, start with one page of search results per claim and increase `page_cap` when needed. Add another proposal only
+when a distinct counterexample or explanation needs its own search. In pass 2, keep judgments concise, describe missing,
+partial or capped coverage in the affected summaries, and use `unknown` when the retained evidence is inadequate.
 
 1. Write no hashes, versions, record ids or timestamps. The system adds them.
 2. Do not state what was searched beyond citing `proposal_id`s.

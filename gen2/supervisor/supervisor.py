@@ -216,13 +216,10 @@ class Supervisor:
     def _live_permission(self, valid_until):
         return instants.is_utc_instant(valid_until) and not instants.walk_permission(instants.utc_instant_ns(valid_until), instants.utc_instant_ns(self._now()))
 
-    def _replacement_claimable(self, topic_id, base, *, replay=None):
-        status = self.control.status({"topic_id": topic_id})
-        if status.get("status") != "ok":
-            return False
-        topic = status["topics"][0]
+    def _replacement_claimable(self, status, base, *, replay=None):
+        topic = status["topics"][0] if status.get("status") == "ok" else {}
         return self.pending_requeue(topic, base) or (replay is not None and any(
-            lane["last_invocation_id"] == replay for lane in topic["lanes"]))  # the Router checks exact claim replay
+            lane["last_invocation_id"] == replay for lane in topic.get("lanes", ())))  # the Router checks exact claim replay
 
     def replacement_order(self, base, successor):
         found = None
@@ -255,7 +252,7 @@ class Supervisor:
         # Competing preparations for one base share its lock, including the last permission check before publication.
         with self._exclusive({"invocation_id": base}) if base else contextlib.nullcontext():
             if base and self.replacement_order(base, order.invocation_id) is None:
-                if not self._replacement_claimable(order.topic_id, base):
+                if not self._replacement_claimable(self.control.status({"topic_id": order.topic_id}), base):
                     return "step_failed"
                 if not self._live_permission(valid_until):
                     return "live_not_authorized"
@@ -597,7 +594,7 @@ class Supervisor:
             raise Waiting("stalled")
         raise Waiting("unknown_unresolved")
 
-    READS = frozenset({"invocation_status"})
+    READS = frozenset({"invocation_status", "status"})
 
     def _call(self, job: jobs.Job, journal: dict, method: str, request: dict) -> dict:
         """Refuse calls for stalled or settled jobs; only an answered write refunds the outage budget (L-6, RG-3; Astra 1c A5)."""
@@ -872,8 +869,10 @@ class Supervisor:
             if order.get(context) is not None:
                 request[context] = order[context]
         if order.get("live") and (base := order.get("retry_of")):
-            if self.replacement_order(base, order["invocation_id"]) != order or not self._replacement_claimable(
-                    order["topic_id"], base, replay=order["invocation_id"]):
+            if not self._live_permission(self._valid_until.get()):
+                raise Waiting("live_not_authorized")
+            status = self._call(job, journal, "status", {"topic_id": order["topic_id"]})
+            if not self._replacement_claimable(status, base, replay=order["invocation_id"]):
                 raise Waiting("step_failed")
             if not self._live_permission(self._valid_until.get()):
                 raise Waiting("live_not_authorized")

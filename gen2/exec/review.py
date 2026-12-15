@@ -39,6 +39,7 @@ def review_view(admission: Mapping, records: Mapping[str, Sequence[Mapping]], te
         if c["claim_id"] not in latest or c["revision"] > latest[c["claim_id"]]["revision"]:
             latest[c["claim_id"]] = c
     return {"dossier": {"revision": dossier["dossier_revision"], "content_hash": dossier["content_hash"],
+                        "excused_research_attempts": dossier["document"].get("excused_research_attempts", []),
                         "contract_revision": dossier["contract_revision"], "result": dossier["document"]["result"]},
             "claims": [{"claim_ref": c["claim_id"], "revision": c["revision"], "status": c["status"], "tier": c["required_access_tier"],
                         "text": text_of(c["text_ref"])} for _, c in sorted(latest.items()) if c["load_bearing"]],
