@@ -8,8 +8,12 @@ import tomllib
 import unittest
 from unittest import mock
 from pathlib import Path
+from types import SimpleNamespace
 
 from deploy.gen2.live import build, fixture, gateway_registry as g, q_net
+from gateway.research_gateway.adapters.base import Client, FakeTransport
+from gateway.research_gateway.core import router
+from gateway.research_gateway.core.broker import Broker
 
 ROOT = Path(__file__).parent
 PUBLIC, Q = g.read_inputs()
@@ -21,6 +25,17 @@ class Registry(unittest.TestCase):
     def test_exact_enabled_set_with_q_2e1_explicitly_false(self):
         rows = {r["id"]: r for r in tomllib.loads(g.check(PUBLIC, Q, SEED, g.ENABLED).decode())["source"]}
         self.assertEqual({i: r["enabled"] for i, r in rows.items() if r["enabled"] or i == "q_2e1"}, {"semanticscholar": True, "q_2e1": False})
+
+    def test_find_refuses_the_disabled_fixture_in_the_live_seed(self):
+        find = mock.Mock(return_value={"records": []})
+        adapters = {"q_2e1": SimpleNamespace(SOURCE_ID="q_2e1", find=find)}
+        client = Client(broker=Broker({}), transport=FakeTransport())
+        request = {"request_type": "find", "kind": "article", "query": "2e1-q-positive",
+                   "limit": 1, "lanes": ["q_2e1"]}
+        out = router.execute(router.Router(ROWS, adapters), request, client)
+        find.assert_not_called()
+        self.assertEqual(out["lanes"], [])
+        self.assertEqual(out["facts"], ["q_2e1: not a find lane for this request (lanes filter)"])
 
     def test_metadata_rate_and_policy_survive(self):
         rows = {r["id"]: r for r in tomllib.loads(SEED.decode())["source"]}
