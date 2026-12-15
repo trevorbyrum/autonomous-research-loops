@@ -1041,8 +1041,10 @@ class Router:
                 stored = self._one("dossiers", {"topic_id": req["topic_id"], "dossier_revision": req["subject"]["revision"]})
                 if stored is not None:
                     doc = stored["document"]
-                    if self._schemas.errors(doc, "dossier-v2.schema.json") or "material_digest" not in doc or doc["evaluator_version"] != material.EVALUATOR:
+                    if self._schemas.errors(doc, "dossier-v2.schema.json") or "material_digest" not in doc:
                         raise Refusal("decision_refused", "dossier has no supported material binding; reassemble and review")
+                    if doc["evaluator_version"] != material.EVALUATOR:
+                        raise Refusal("stale_inputs", "dossier evaluator changed; reassemble and review")
                     def prepare(inputs):
                         if material.digest(inputs.raw, doc["history"]) != doc["material_digest"]:
                             raise Refusal("stale_inputs", "material operands changed since the dossier was assembled; reassemble")

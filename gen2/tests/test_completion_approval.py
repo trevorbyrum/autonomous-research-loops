@@ -41,6 +41,14 @@ class ApprovalTest(rf.ContractWorld):
         self.assertEqual(self.f.approve_candidate(candidate)["status"], "replayed")
         self.refused(candidate, "decision_id_conflict", "different content", hash=rf.h("e"))
 
+    def test_previous_evaluator_requires_reassembly_but_recorded_approval_replays(self):
+        with patch.object(material, "EVALUATOR", "stopping-result/1+coverage-attribution/1"):
+            old = self.f.candidate()
+        self.refused(old, "stale_inputs", "dossier evaluator changed")
+        with patch.object(material, "EVALUATOR", "stopping-result/1+coverage-attribution/1"):
+            self.assertEqual(self.f.approve_candidate(old, did="opd_oldlabel01")["status"], "applied")
+        self.assertEqual(self.f.approve_candidate(old, did="opd_oldlabel01")["status"], "replayed")
+
     def test_satisfied_and_exact_review_are_required(self):
         candidate = self.f.candidate(review=False)
         self.refused(candidate, "decision_refused", "sufficiency review of this exact dossier revision and hash")

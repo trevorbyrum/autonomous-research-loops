@@ -61,11 +61,15 @@ class LivePolicy(unittest.TestCase):
         base = (ROOT / "nginx.conf").read_bytes()
         view = dict(fixture_relay=base, provider_ip="192.0.2.9", hostname="untrusted.invalid")
         result = live.relay_config(view)
+        previously_qualified = result.replace(b"client_max_body_size 1m;", b"client_max_body_size 128k;")
+        self.assertEqual(result.count(b"client_max_body_size 1m;"), 1)
+        self.assertEqual(hashlib.sha256(previously_qualified).hexdigest(),
+                         "22bb74d274d2d14010b07f53d746ed529dbde915b4bfd9ddca604d67b0bb9eb5")
         self.assertEqual(result, live.relay_config(dict(fixture_relay=base)))   # no other operand reaches the bytes
         self.assertEqual(re.findall(rb"proxy_pass ([^;]*);", result), [b"https://chatgpt.com:443/backend-api/codex/responses"])
         self.assertNotIn(b"192.0.2.9", result)
         self.assertIsNone(re.search(rb"(?m)^\s*resolver", result))
-        for required in (b"client_max_body_size 128k;", b"rate=1r/m;", b"limit_req zone=model nodelay;",
+        for required in (b"client_max_body_size 1m;", b"rate=1r/m;", b"limit_req zone=model nodelay;",
                          b"limit_req_status 429;", b"proxy_ssl_verify_depth 2;", b'"upstream":"$upstream_addr"',
                          b"proxy_ssl_name chatgpt.com;", b"proxy_ssl_server_name on;", b"proxy_ssl_verify on;",
                          b"proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;", b"proxy_ssl_protocols TLSv1.2 TLSv1.3;",

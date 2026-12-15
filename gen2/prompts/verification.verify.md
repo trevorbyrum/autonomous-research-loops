@@ -34,6 +34,10 @@ One file, `/out/judgment.json`, strict JSON, exactly these keys:
 
 ## Rules
 
+Use one short exact quote when it suffices, and concise, evidence-specific notes for all four checks.
+The single verification order has room for sixteen claim/source-version pairs. Preserve the input's required tiers and
+conflicts. Identify any source or check you could not assess in the notes for the affected claim.
+
 1. A quote that is not in `content` exactly is rejected. Copy it; do not tidy it.
 2. A claim stronger than the text (a broader population, a causal word for a correlation, a number the text does not give)
    is `partially_supports` or `does_not_support`, with the mismatch in the relevant check's `note`.

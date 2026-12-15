@@ -127,6 +127,10 @@ class RecorderMissing(Exception):
     """A purpose whose evidence a recorder must write has none installed on this station."""
 
 
+class ReplacementAmbiguous(ValueError):
+    """The station cannot establish that this is the only replacement order."""
+
+
 class Held(Waiting):
     """The chokepoint made no router call (Supervisor._call): the job the
     request is for is stalled on an open incident ("stalled"), or settled
@@ -180,7 +184,55 @@ class Supervisor:
     def job(self, invocation_id: str) -> jobs.Job:
         return jobs.Job(self.jobs_root, "job-" + invocation_id)
 
-    def prepare(self, order: WorkOrder, *, live: bool = False) -> None:
+    def current_live_order(self, order: Mapping) -> bool:
+        """The protected plan still belongs to the same qualified deployment."""
+        return bool(order.get("live") and self.dispatch is not None and self.dispatch.qualified
+                    and self.dispatch.plan(order) == order.get("plan"))
+
+    def retryable_end(self, order: Mapping, admission: Mapping) -> bool:
+        """One current, confirmed failure with no unknown episode or rejection."""
+        job = self.job(order["invocation_id"])
+        journal = self._journal(job)
+        if journal.get("settled") != "failed" or any(journal.get(k) for k in
+                ("unlaunched", "incident", "exhausted", "unresolved", "recovering", "recoveries")):
+            return False
+        dispatch, grant = journal.get("dispatch", {}), journal.get("grant", {})
+        if not (dispatch.get("recorded") is True and dispatch.get("current_end") is True
+                and grant.get("admission") == admission and self.current_live_order(order)):
+            return False
+        complete = authenticated_end(job, order["plan"], journal.get("collected"))
+        if (not complete or complete["disposition"].get("disposition") not in ("transport_failed", "unknown")
+                or job.read("identity.json") is None):
+            return False
+        status = self.control.invocation_status({"capability_id": grant["capability_id"], "invocation_id": order["invocation_id"]})
+        return status.get("state") == "failed" and status.get("unknown_episode") == 0 and not status.get("topic_paused")
+
+    @staticmethod
+    def pending_requeue(topic, base, attempt=2):
+        return not (topic.get("paused_at") or topic.get("holds")) and any(
+            (lane["last_invocation_id"], lane["state"], lane["requeue_hold"], lane["requeue"]) ==
+            (base, "failed", None, {"attempt": attempt, "requested_by": "operator", "claimed_by": None}) for lane in topic.get("lanes", ()))
+
+    def _live_permission(self, valid_until):
+        return instants.is_utc_instant(valid_until) and not instants.walk_permission(instants.utc_instant_ns(valid_until), instants.utc_instant_ns(self._now()))
+
+    def _replacement_claimable(self, status, base, *, replay=None):
+        topic = status["topics"][0] if status.get("status") == "ok" else {}
+        return self.pending_requeue(topic, base) or (replay is not None and any(
+            lane["last_invocation_id"] == replay for lane in topic.get("lanes", ())))  # the Router checks exact claim replay
+
+    def replacement_order(self, base, successor):
+        found = None
+        for entry in jobs.entries(self.jobs_root):
+            order = entry.order or {}
+            if entry.name == "job-" + successor and entry.kind == jobs.VALID and order.get("retry_of") == base:
+                found = order
+            elif (entry.kind == jobs.CORRUPT and (not order or order["invocation_id"] == base)
+                    or order.get("retry_of") == base or entry.name == "job-" + successor and entry.kind != jobs.PRE_PREPARE):
+                raise ReplacementAmbiguous("ambiguous replacement order")
+        return found
+
+    def prepare(self, order: WorkOrder, *, live: bool = False, valid_until: str | None = None) -> str | None:
         """Make the order durable under its job handle (the claim is sent from
         the stored order, so a restart re-sends the same claim, L-8). An order
         pins a recorded config bundle: one the resolver does not know raises
@@ -196,15 +248,25 @@ class Supervisor:
         if self._policies is not None:
             self._policies(order.config_bundle_hash)
         job = self.job(order.invocation_id)
-        job.prepare({**asdict(order), "command": list(order.command), "env": dict(order.env),
-                     "reservation": None if order.reservation is None else dict(order.reservation),
-                     **({"live": True, "plan": plan} if live else {})})   # one atomic write: live intent and its plan are inseparable from the order
-        if live and job.read("docker-plan.json") is None:
-            job.write("docker-plan.json", plan)   # the backend's copy; the start gate re-materializes it from the order if a crash lost it
+        base = order.retry_of if live else None
+        # Competing preparations for one base share its lock, including the last permission check before publication.
+        with self._exclusive({"invocation_id": base}) if base else contextlib.nullcontext():
+            if base and self.replacement_order(base, order.invocation_id) is None:
+                if not self._replacement_claimable(self.control.status({"topic_id": order.topic_id}), base):
+                    return "step_failed"
+                if not self._live_permission(valid_until):
+                    return "live_not_authorized"
+            job.prepare({**asdict(order), "command": list(order.command), "env": dict(order.env),
+                         "reservation": None if order.reservation is None else dict(order.reservation),
+                         **({"live": True, "plan": plan} if live else {})})   # one atomic write: live intent and its plan are inseparable from the order
+            if live and job.read("docker-plan.json") is None:
+                job.write("docker-plan.json", plan)   # the backend's copy; the start gate re-materializes it from the order if a crash lost it
 
     def submit(self, order: WorkOrder, *, live: bool = False, valid_until: str | None = None) -> str:
-        self.prepare(order, live=live)
-        return self.advance(order.invocation_id, valid_until=valid_until if live else None)
+        try:
+            return self.prepare(order, live=live, valid_until=valid_until) or self.advance(order.invocation_id, valid_until=valid_until if live else None)
+        except Busy as busy:
+            return str(busy)
 
     def recover(self) -> dict[str, str]:
         """Resume each job under its lock without refilling spent budgets (L-6; Astra 1c A5)."""
@@ -532,7 +594,7 @@ class Supervisor:
             raise Waiting("stalled")
         raise Waiting("unknown_unresolved")
 
-    READS = frozenset({"invocation_status"})
+    READS = frozenset({"invocation_status", "status"})
 
     def _call(self, job: jobs.Job, journal: dict, method: str, request: dict) -> dict:
         """Refuse calls for stalled or settled jobs; only an answered write refunds the outage budget (L-6, RG-3; Astra 1c A5)."""
@@ -806,6 +868,14 @@ class Supervisor:
         for context in ("retry_of", "reservation"):  # the stored order's scheduling context, whatever the kind: the router judges it
             if order.get(context) is not None:
                 request[context] = order[context]
+        if order.get("live") and (base := order.get("retry_of")):
+            if not self._live_permission(self._valid_until.get()):
+                raise Waiting("live_not_authorized")
+            status = self._call(job, journal, "status", {"topic_id": order["topic_id"]})
+            if not self._replacement_claimable(status, base, replay=order["invocation_id"]):
+                raise Waiting("step_failed")
+            if not self._live_permission(self._valid_until.get()):
+                raise Waiting("live_not_authorized")
         grant = self._call(job, journal, "claim", request)
         self._fault("claimed")
         if grant["status"] not in ("granted", "replayed"):
@@ -1012,7 +1082,7 @@ class Supervisor:
         if reply.get("status") not in ("recorded", "replayed"):
             self._incident(job, journal, "dispatch_result_unrecorded", reason=reply.get("reason"))
             raise Waiting("stalled")
-        dispatch["recorded"] = True
+        dispatch.update(recorded=True, current_end=reply.get("trial_stopped") is False)
         self._save(job, journal)
 
     def _await_identity(self, job: jobs.Job, grace: float) -> dict:

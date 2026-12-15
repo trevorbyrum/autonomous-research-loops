@@ -54,6 +54,13 @@ One file, `/out/judgment.json`, strict JSON, exactly these keys:
 
 ## Rules
 
+Use compact JSON and short, evidence-specific summaries. Give each assessed work one screening row.
+In the obligation summaries, report the presented and assessed counts and their difference as unassessed.
+Label visible cuts and material gaps. Leave corpus totals to the dossier.
+
+The single verification order has room for sixteen load-bearing claim/source-version pairs. Preserve conflicting sources and
+required access tiers. Say which obligations or claims need more verification when the full evidence cannot fit.
+
 1. Write no ids, hashes, versions, source versions or timestamps. The system adds them.
 2. A claim must follow from a cited source. Do not cite a source you did not read, and do not claim more
    than it says.

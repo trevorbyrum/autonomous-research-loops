@@ -165,6 +165,7 @@ def shown_text(shown: Mapping) -> str:
     dossier = shown["dossier"]
     lines = [f"dossier revision {dossier['revision']} ({dossier['content_hash']}): {dossier['state']}"]
     lines += [f"  gate {g['gate']}: {g['state']}" for g in dossier["gates"]]
+    lines += [f"  research attempt {a['invocation_id']}: {a['state']} ({a['reason']})" for a in dossier.get("excused_research_attempts", [])]
     for review in shown["reviews"]:
         lines.append(f"  review {review['outcome']}: {review['summary']}")
         lines += [f"    evidence {e['content_hash']}{' (cut)' if e['cut'] else ''}: {e['text'] if e['text'] is not None else 'NOT RETAINED'}" for e in review["evidence"]]

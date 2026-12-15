@@ -13,7 +13,7 @@ from gen2.store.capture import RawTable, TopicCapture, input_hash
 # Written by every commit or by the dossier route, or scheduling and staging state.
 EXCLUDED = frozenset({"dossiers", "queue_entries", "leases", "artifacts", "artifact_topics"})
 INVOCATION_COLUMNS = ("invocation_id", "kind", "state", "parent_invocation_id", "requested_by_invocation_id", *PINS)
-EVALUATOR = "stopping-result/1+coverage-attribution/1"
+EVALUATOR = "stopping-result/1+coverage-attribution/2"
 
 
 def _narrow(table: RawTable, keep: tuple[str, ...]) -> RawTable:

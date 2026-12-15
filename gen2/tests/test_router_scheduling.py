@@ -225,6 +225,9 @@ class RequeueTest(PolicyCase):
         retry = self.claim("inv_discov02", "discovery", retry_of="inv_discov01")
         self.assertEqual(retry["status"], "granted")
         self.assertEqual(self.claim("inv_discov02", "discovery", retry_of="inv_discov01")["status"], "replayed")  # the same claim again
+        before = self.state()
+        self.refused(self.claim("inv_discov03", "discovery", retry_of="inv_discov01"), "request_invalid", before,
+                     "not ended work waiting in this lane")
         conflict = self.claim("inv_discov02", "discovery")
         self.assertEqual(conflict.get("reason"), "invocation_id_conflict")  # the same id without its retry_of is another request
         self.assertEqual(first["status"], "granted")

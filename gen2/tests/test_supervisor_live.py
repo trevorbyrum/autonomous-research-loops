@@ -714,6 +714,32 @@ class FailedEnd(LiveWorld):
     def test_a_credential_rejection_shaped_end_with_no_outcome_also_records(self):
         self.assert_recorded(*self.failed_end({"disposition": "unknown", "reason": "relay_401"}, code=1))
 
+    def test_confirmed_replacement_still_loses_to_another_topics_occupied_slot(self):
+        original, _, outcome = self.failed_end({"disposition": "transport_failed", "reason": "upstream_503"})
+        self.assertEqual(outcome, "failed")
+        order = original.read("order.json")
+        admission = original.read("journal.json")["grant"]["admission"]
+        supervisor = self.live_supervisor()
+        self.assertTrue(supervisor.retryable_end(order, admission))
+        self.assertEqual(self.router.requeue({"invocation_id": MAIN, "requested_by": "operator",
+                                             "reason": "reviewed transient end"})["status"], "requeued")
+        self.to_queued(rf.OTHER)
+        occupying = "inv_occupied02"
+        supervisor.prepare(self.order("research_pass", [{"op": "hang"}], inv=occupying, topic=rf.OTHER), live=True)
+        self.assertEqual(supervisor.advance(occupying, valid_until=WALK_EXPIRY), "running")
+        retry = "inv_retry0002"
+        replacement = dataclasses.replace(self.order("research_pass", succeed(retry), inv=retry), retry_of=MAIN)
+        self.assertIsNone(supervisor.prepare(replacement, live=True, valid_until=WALK_EXPIRY))
+        self.assertEqual(supervisor.advance(retry, valid_until=WALK_EXPIRY), "cancelled")
+        self.assertIsNone(supervisor.job(retry).read("spawn.json"))
+        self.assertEqual(len(self.audit("dispatch_authorized")), 2)  # original and other topic only
+        result, = self.audit("dispatch_result")
+        self.assertEqual(result["charge_minor_units"], 400)
+        with unittest.mock.patch.object(docker_cli, "contain_job"):
+            self.finish_backend(supervisor.job(occupying))
+            self.router.request_cancel({"invocation_id": occupying, "requested_by": "operator", "reason": "fixture cleanup"})
+            self.assertEqual(supervisor.advance(occupying), "cancelled")
+
     def test_a_failed_job_lists_the_evidence_it_set_aside_in_its_collected_end(self):
         job, refs, _ = self.failed_end({"disposition": "unknown"})
         self.assertEqual(sorted(r["content_hash"] for r in job.read("journal.json")["collected"]["evidence"]), sorted(r["content_hash"] for r in refs))

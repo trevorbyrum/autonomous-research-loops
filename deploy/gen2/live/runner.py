@@ -3,6 +3,7 @@ import hashlib
 import os
 import stat
 import sys
+import tempfile
 
 PINS = {
     "config.toml": {"dcb6af6dce43e75b918cf33bd57dede1ca8f202849a3f0a9affd814b64259cb1",
@@ -82,8 +83,17 @@ def launch(seed="/seed", home="/auth/codex", inputs="/inputs"):
     env = dict(PATH="/usr/local/bin:/usr/bin:/bin", HOME="/work/home", CODEX_HOME="/auth/codex",
                SHELL="/bin/bash", LANG="C.UTF-8", LC_ALL="C.UTF-8", TMPDIR="/tmp", TERM="dumb",
                GEN2_INVOCATION_ID=invocation)
-    os.execve("/usr/local/bin/codex", ["codex", "exec", "--strict-config", "--json", "--ephemeral",
-              "--skip-git-repo-check", "--ignore-rules", "--cd", "/work", "--color", "never", "--output-last-message", "/out/judgment.json", "--", prompt], env)
+    with tempfile.TemporaryFile(dir="/work") as stream:
+        stream.write(prompt.encode("utf-8"))
+        stream.flush()
+        stream.seek(0)
+        if stream.fileno() == 0:
+            os.set_inheritable(0, True)
+        else:
+            os.dup2(stream.fileno(), 0, inheritable=True)
+        os.execve("/usr/local/bin/codex", ["codex", "exec", "--strict-config", "--json", "--ephemeral",
+                  "--skip-git-repo-check", "--ignore-rules", "--cd", "/work", "--color", "never",
+                  "--output-last-message", "/out/judgment.json", "--", "-"], env)
 
 
 if __name__ == "__main__":

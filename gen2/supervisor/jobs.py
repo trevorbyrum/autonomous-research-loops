@@ -122,7 +122,7 @@ HARNESS_ORDER_KEYS = frozenset({"command", "env"})  # the whole of a qualificati
 
 
 class Entry:
-    """One jobs-root entry as the station reads it: its `kind`, its order when VALID, the journal when it has one, and why when CORRUPT."""
+    """An entry's classification, readable station order, valid journal and corruption reason."""
     def __init__(self, name: str, kind: str, order: dict | None = None, journal: dict | None = None, reason: str = "") -> None:
         self.name, self.kind, self.order, self.journal, self.reason = name, kind, order, journal or {}, reason
 
@@ -255,7 +255,7 @@ JOURNAL_FIELDS = {
     "recoveries": (False, _list(_of({"incident": (True, _of(INCIDENT)), "outcome": (True, _any)}))),
     "grant": (False, _of({k: (True, _any) for k in ("capability_id", "invocation_id", "topic_id", "admission", "config_bundle_hash")}
                           | {"lease": (True, _of({"lease_id": (True, _any), "generation": (True, _any)}))})),
-    "dispatch": (False, _of({"admission_ref": (True, _any), "run_id": (True, _any), "attempt": (True, _any), "recorded": (False, lambda v: isinstance(v, bool))})),
+    "dispatch": (False, _of({"admission_ref": (True, _any), "run_id": (True, _any), "attempt": (True, _any), "recorded": (False, lambda v: isinstance(v, bool)), "current_end": (False, lambda v: isinstance(v, bool))})),
     "unresolved": (False, _of({"episode": (True, _any), "since": (True, _instant)})), "outage": (False, _of({"since": (True, _instant)})),
     "budgets": (False, lambda v: _obj(v) and all(_count(n) for n in v.values())),  # an object of retry counters, each incremented by _spend
     "revision": (False, _count), "settled": (False, _opt(_text)), "unlaunched": (False, lambda v: isinstance(v, bool)),
@@ -292,20 +292,23 @@ def entries(root: Path) -> list[Entry]:
         if (path / CONTAINED).exists():  # a contained failure stays blocking across restarts; the operator clears it (delete the file), never a step
             found.append(Entry(name, CORRUPT, reason=_contained_reason(path / CONTAINED)))
             continue
+        order = None
         try:
-            files = {n: _present(path / n) for n in ("order.json", "journal.json")}  # (exists, decoded): a JSON null is present, never absence
+            has_order, order = _present(path / "order.json")  # a JSON null is present, never absence
+            has_journal, journal = _present(path / "journal.json")
         except (ValueError, OSError) as failure:
-            found.append(Entry(name, CORRUPT, reason=f"unreadable order or journal: {type(failure).__name__}"))
+            found.append(Entry(name, CORRUPT, order if _order_shaped(order, name) else None,
+                               reason=f"unreadable order or journal: {type(failure).__name__}"))
             continue
-        (has_order, order), (has_journal, journal) = files["order.json"], files["journal.json"]
+        shaped = order if _order_shaped(order, name) else None
         if not has_order and not has_journal:
             kind = PRE_PREPARE if {e.name for e in path.iterdir()} <= {"scratch"} else CORRUPT
             found.append(Entry(name, kind, reason="" if kind == PRE_PREPARE else "files without an order"))
         elif has_journal and not _fields(journal, JOURNAL_FIELDS):
-            found.append(Entry(name, CORRUPT, reason="journal is not a station journal"))
+            found.append(Entry(name, CORRUPT, shaped, reason="journal is not a station journal"))
         elif not has_journal and isinstance(order, dict) and set(order) == HARNESS_ORDER_KEYS:
             found.append(Entry(name, FOREIGN))
-        elif has_order and _order_shaped(order, name):
+        elif shaped:
             found.append(Entry(name, VALID, order, journal))
         else:
             found.append(Entry(name, CORRUPT, reason="order is not a station order for this directory" if has_order else "journal without an order"))

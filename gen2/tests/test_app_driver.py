@@ -14,6 +14,7 @@ from gen2.app.workflow import Step
 from gen2.core import canonical
 from gen2.exec.common import Refused
 from gen2.supervisor import jobs as supervisor_jobs
+from gen2.supervisor.supervisor import Supervisor as StationSupervisor
 from gen2.tests import supervisor_fixtures as sf
 
 TOPIC = "fleet:topic"
@@ -56,6 +57,8 @@ class Router:
 
 
 class Supervisor:
+    pending_requeue = staticmethod(StationSupervisor.pending_requeue)
+
     def __init__(self, world):
         self.world, self.submitted, self.recovered, self.script, self.lives = world, [], 0, {}, []
         self.permissions, self.submit_result = [], "running"
