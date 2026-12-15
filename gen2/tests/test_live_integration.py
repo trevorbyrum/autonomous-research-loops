@@ -157,7 +157,7 @@ class OperatorReplacement(unittest.TestCase):
 
     def fixture(self, failed_step="research_pass/scope#1", record=req_record):
         with patch.object(offline_run, "Engine", wraps=offline_run.Engine) as opened:
-            run = Offline(record=record, live=True, child_module=__name__)
+            run = Offline(record=record, live=True, child_module="gen2.tests.test_live_integration")
         self.addCleanup(run.close)
         self.engine_args = opened.call_args
         (Path(run.tmp.name) / "station" / "fail-step").write_text(failed_step)
