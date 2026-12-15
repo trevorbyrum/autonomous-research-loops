@@ -55,7 +55,8 @@ One file, `/out/judgment.json`, strict JSON, exactly these keys:
 ## Rules
 
 Use compact JSON and short, evidence-specific summaries. Give each assessed work one screening row.
-Report the presented, assessed and unassessed counts, what the view cuts, and material gaps in the obligation summaries.
+In the obligation summaries, report the presented and assessed counts and their difference as unassessed.
+Label visible cuts and material gaps. Leave corpus totals to the dossier.
 
 The single verification order has room for sixteen load-bearing claim/source-version pairs. Preserve conflicting sources and
 required access tiers. Say which obligations or claims need more verification when the full evidence cannot fit.

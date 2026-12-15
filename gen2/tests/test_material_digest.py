@@ -94,6 +94,27 @@ class DigestTest(World):
             expected = () if kind == "checkpoint" else (tuple(row[table.columns.index(c)] for c in material.INVOCATION_COLUMNS),)
             self.assertEqual(projected.rows, expected, f"material-invocation-kind:{kind}")
 
+    def test_failed_proposal_state_kind_bundle_ancestry_and_observations_are_material(self):
+        invs = table_of(self.raw, "invocations")
+        columns = invs.columns
+        row = dict(zip(columns, next(r for r in invs.rows if r[columns.index("kind")] == "research_pass")))
+        failed = row | {"invocation_id": "inv_failed0001", "state": "failed"}
+        def with_invocation(record):
+            return replacing(self.raw, "invocations", rows=(*invs.rows, tuple(record[k] for k in columns)))
+        raw = with_invocation(failed)
+        baseline = self.digest(raw)
+        for column, value in (("state", "running"), ("kind", "delegate"), ("kind", "checkpoint"),
+                              ("config_bundle_hash", "sha256:" + "a" * 64)):
+            self.assertNotEqual(self.digest(with_invocation(failed | {column: value})), baseline, column)
+        child = row | {"kind": "delegate", "invocation_id": "inv_delegate001"}
+        child_rows = lambda parent: (*table_of(raw, "invocations").rows,
+                                     tuple((child | {"parent_invocation_id": parent})[k] for k in columns))
+        self.assertNotEqual(self.digest(replacing(raw, "invocations", rows=child_rows(failed["invocation_id"]))),
+                            self.digest(replacing(raw, "invocations", rows=child_rows(None))))
+        observations = table_of(raw, "search_observations")
+        own = tuple(failed["invocation_id"] if k == "invocation_id" else value for k, value in zip(observations.columns, observations.rows[0]))
+        self.assertNotEqual(self.digest(replacing(raw, "search_observations", rows=(*observations.rows, own))), baseline)
+
     def test_holds_a_delegate_and_a_research_state_change_flip_it(self):
         self.hold(self.capture_grant, "hold_judge0001")
         held = material.digest(self.store.capture_topic(TOPIC), "native")

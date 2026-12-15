@@ -7,20 +7,41 @@ is lane C's.
 """
 import json
 import sqlite3
+import time
 import unittest
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from threading import Barrier
 from unittest.mock import patch
 from pathlib import Path
 
+from gen2 import accounting
 from gen2.core import canonical
 from gen2.core.control import ControlUnavailable
-from gen2.core.instants import utc_now
-from gen2.router import search_capture
+from gen2.core.instants import utc_instant_ns, utc_now
+from gen2.router import material
+from gen2.router.accounting import convert_inventory
 from gen2.supervisor import jobs
 from gen2.tests import offline_run
 from gen2.tests.offline_run import Offline
 from gen2.tests.test_supervisor_live import MANIFEST, record_doc
 
 CHILD = "gen2.tests.live_fixture_child"
+PAUSE_LAUNCHER = """
+import runpy, sys, time
+shim, directory = sys.argv[1:]
+launcher = runpy.run_path(shim)['main']
+write = launcher.__globals__['atomic_write']
+def before_identity(path, value):
+    if path.name == 'identity.json':
+        path.with_name('identity-paused').touch()
+        time.sleep(30)
+    write(path, value)
+launcher.__globals__['atomic_write'] = before_identity
+sys.exit(launcher([shim, directory]))
+"""
 POLICY = {"run_id": "trial-1", "accounting_owner": "operator", "deadline_at": "2026-12-30T00:00:00Z", "max_attempts": 60, "ceiling_minor_units": 10000,
           "currency": "USD", "ceiling_scope": ["model", "delegates", "retries", "verification", "gateway", "maintenance"], "policy_version": "v1"}
 
@@ -32,6 +53,12 @@ def record(root):
 def audit(run, kind):
     with sqlite3.connect(Path(run.tmp.name) / "station" / "store.sqlite3") as db:
         return [json.loads(row[0]) for row in db.execute("SELECT detail FROM audit_events WHERE kind = ? ORDER BY at, audit_event_id", (kind,))]
+
+
+def stop_launcher(child):
+    if child.poll() is None:
+        child.terminate()
+        child.wait(timeout=5)
 
 
 class LiveFixtureRoute(unittest.TestCase):
@@ -95,6 +122,34 @@ def req_record(root, *, ceiling=42, attempts=7):
 
 
 class OperatorReplacement(unittest.TestCase):
+    def setUp(self):
+        self.launches = Counter()
+        self.pause_identity = False
+        popen = jobs.subprocess.Popen
+
+        def launch(argv, *args, **kwargs):
+            if len(argv) != 3 or not str(argv[1]).endswith("/jobshim.py"):
+                return popen(argv, *args, **kwargs)
+            directory = Path(argv[-1])
+            pause = self.pause_identity and json.loads((directory / "order.json").read_bytes())["retry_of"]
+            if pause:
+                # Use the real launcher and hold it after taking its lock but before publishing identity.
+                argv = [argv[0], "-c", PAUSE_LAUNCHER, *argv[1:]]
+            child = popen(argv, *args, **kwargs)
+            self.launches[directory] += 1
+            if pause:
+                self.addCleanup(stop_launcher, child)
+                for _ in range(200):
+                    if (directory / "identity-paused").exists():
+                        break
+                    time.sleep(.01)
+                self.assertTrue((directory / "identity-paused").exists())
+            return child
+
+        instrumentation = patch.object(jobs.subprocess, "Popen", side_effect=launch)
+        instrumentation.start()
+        self.addCleanup(instrumentation.stop)
+
     def fixture(self, failed_step="research_pass/scope#1", record=req_record):
         with patch.object(offline_run, "Engine", wraps=offline_run.Engine) as opened:
             run = Offline(record=record, live=True, child_module=__name__)
@@ -107,12 +162,15 @@ class OperatorReplacement(unittest.TestCase):
         self.assert_accounting(run, invocation, 1, 1, 1, 6)
         return run, invocation
 
-    def restart(self, run):
-        # Restart the hosted owner and supervisor on disk. Retain this fixture's
-        # qualified authority; new-epoch dispatch fencing has separate tests.
+    def restart(self, run, authority=None):
         run.engine.close()
         open_station = offline_run.open_station
-        with patch.object(offline_run, "open_station", side_effect=lambda root, **kw: open_station(root, **(kw | {"create": False}))):
+        def reopen(root, **kw):
+            if authority is not None:
+                kw["router_options"] |= {"dispatch_authority": authority}
+                kw["supervisor_options"] |= {"dispatch": authority}
+            return open_station(root, **(kw | {"create": False}))
+        with patch.object(offline_run, "open_station", side_effect=reopen):
             run.engine = offline_run.Engine(*self.engine_args.args, **self.engine_args.kwargs)
         host, port = run.engine.address
         run.environ["GEN2_OPERATOR_URL"] = f"http://{host}:{port}"
@@ -121,8 +179,10 @@ class OperatorReplacement(unittest.TestCase):
         job = run.composition.station.supervisor.job(invocation)
         authorized = [r for r in audit(run, "dispatch_authorized") if r["origin"]["invocation_id"] == invocation]
         settled = [r for r in audit(run, "dispatch_result") if r["evidence"]["origin"]["invocation_id"] == invocation]
-        self.assertEqual((len(authorized), int(job.read("spawn.json") is not None), len(settled),
+        self.assertEqual((len(authorized), self.launches[job.dir], len(settled),
                           sum(r["charge_minor_units"] for r in settled)), (intents, starts, results, charge))
+        marker = job.read("spawn.json") or {"attempts": 0, "failed": 0}
+        self.assertEqual((marker["attempts"], marker["failed"]), (starts, 0))
 
     def requeue(self, run, original):
         result = run.command("requeue", {"invocation_id": original, "reason": "operator reviewed the original end"})
@@ -163,18 +223,22 @@ class OperatorReplacement(unittest.TestCase):
                 self.assert_accounting(run, original, 1, 1, 1, 6)
                 self.assert_accounting(run, successor, 1, 1, 1, 6)
                 if step == "research_pass/scope#1":
-                    rows = {r["invocation_id"]: r for r in run.records("invocations")}
-                    facts = run.records("audit_events")
-                    observations = run.records("search_observations")
-                    retries = run.records("retries")
-                    plans = {successor: {}}
-                    receipts = run.records("operation_receipts")
-                    self.assertEqual(search_capture.replaced_without_capture(lambda _: retries, rows, facts, plans, observations, receipts), {original})
-                    # A retry cannot erase partial observations or unknown-end history.
-                    self.assertEqual(search_capture.replaced_without_capture(lambda _: retries, rows, facts, plans,
-                        [*observations, {"invocation_id": original}], receipts), set())
-                    changed = rows | {original: rows[original] | {"unknown_episode": 1}}
-                    self.assertEqual(search_capture.replaced_without_capture(lambda _: retries, changed, facts, plans, observations, receipts), set())
+                    # Repeat the reviewer's detached mutation without touching the retained audit.
+                    topic = run.topic()["topic_id"]
+                    raw = run.engine.call(lambda station: station.router._accounting.capture(topic, "native"))
+                    audits = next(t for t in raw.tables if t.name == "audit_events")
+                    columns = [audits.columns.index(k) for k in ("kind", "invocation_id")]
+                    rows = tuple(row for row in audits.rows if tuple(row[i] for i in columns) != ("dispatch_result", original))
+                    self.assertEqual(len(rows), len(audits.rows) - 1)
+                    changed = replace(raw, tables=tuple(replace(t, rows=rows) if t is audits else t for t in raw.tables))
+                    bundle = child["config_bundle_hash"]
+                    def units(snapshot):
+                        return accounting.candidate_units(convert_inventory(topic, snapshot, "native", modes={bundle: True}))
+                    self.assertEqual((units(raw).retrieved_records.value, units(raw).deduplicated_works.value), (4, 2))
+                    self.assertEqual(units(raw), units(changed))
+                    self.assertEqual(material.digest(raw, "native"), material.digest(changed, "native"))
+                    self.assertFalse(any(t.name == "retries" for t in raw.tables))
+                self.assertFalse(any(r["kind"] == "search_plan/1" and r["invocation_id"] == original for r in run.records("audit_events")))
 
                 parents = [r["requested_by_invocation_id"] for r in run.records("invocations") if r["kind"] == "discovery"]
                 self.assertNotIn(original, parents)
@@ -190,18 +254,76 @@ class OperatorReplacement(unittest.TestCase):
         self.requeue(run, original)
         for request in ({}, {"live": True, "valid_until": utc_now()}):
             result = run.command("walk", {"topic_id": run.topic()["topic_id"], **request})
-            self.assertEqual(result["code"], "step_failed")
+            self.assertEqual(result["code"], "live_not_authorized" if request else "step_failed")
             self.assertEqual(self.replacements(run, original), [])
-        job = run.composition.station.supervisor.job(original)
-        recorded = (job.scratch / "inputs" / "input.json").read_bytes()
-        with patch.object(offline_run.Driver, "_retry_requested", side_effect=[True, False]):
-            self.assertEqual(run.tick()["code"], "live_not_authorized")
-        self.assertEqual((job.scratch / "inputs" / "input.json").read_bytes(), recorded)
-        self.assertEqual(self.replacements(run, original), [])
         self.assertEqual(run.walk(), "stopped: step_failed")
         child, = self.replacements(run, original)
         self.assert_accounting(run, child["invocation_id"], 0, 0, 0, 0)
         self.assert_accounting(run, original, 1, 1, 1, 6)
+
+    def test_expiry_between_driver_and_submit_leaves_requeue_unused(self):
+        run, original = self.fixture()
+        self.requeue(run, original)
+        supervisor = run.composition.station.supervisor
+        submit = supervisor.submit
+        def delayed(order, *, live, valid_until):
+            delay = (utc_instant_ns(valid_until) - time.time_ns()) / 1e9
+            self.assertGreater(delay, 0)
+            time.sleep(delay + .015)
+            self.assertEqual(order.retry_of, original)
+            return submit(order, live=live, valid_until=valid_until)
+
+        job = supervisor.job(original)
+        recorded = (job.scratch / "inputs" / "input.json").read_bytes()
+        request = {"topic_id": run.topic()["topic_id"], "live": True,
+                   "valid_until": (datetime.now(timezone.utc) + timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
+        with patch.object(supervisor, "submit", side_effect=delayed) as called:
+            self.assertEqual(run.command("walk", request)["code"], "live_not_authorized")
+        self.assertEqual(called.call_count, 1)
+        self.assertEqual((job.scratch / "inputs" / "input.json").read_bytes(), recorded)
+        self.assertEqual(self.replacements(run, original), [])
+        retry, = run.records("retries")
+        self.assertIsNone(retry["retry_invocation_id"])
+        self.assertEqual(len(run.records("invocations")), 1)
+        self.assert_accounting(run, original, 1, 1, 1, 6)
+        self.assertEqual(sum(self.launches.values()), 1)
+
+    def test_stale_driver_requeue_does_not_prepare_an_order(self):
+        run, original = self.fixture()
+        read = offline_run.Driver.topic
+        def stale(driver):
+            topic = read(driver)
+            lane, = (lane for lane in topic["lanes"] if lane["last_invocation_id"] == original)
+            lane["requeue"] = {"attempt": 2, "requested_by": "operator", "claimed_by": None}
+            return topic
+        with patch.object(offline_run.Driver, "topic", stale):
+            reply = run.tick()
+        self.assertEqual(self.replacements(run, original), [])
+        self.assertEqual(reply.get("code"), "step_failed")
+        self.assertEqual(run.records("retries"), [])
+        self.assertEqual(len(run.records("invocations")), 1)
+        self.assert_accounting(run, original, 1, 1, 1, 6)
+        self.assertEqual(sum(self.launches.values()), 1)
+
+    def test_two_walkers_share_one_replacement_start_and_charge(self):
+        run, original = self.fixture()
+        self.requeue(run, original)
+        gate = Barrier(2, timeout=5)
+        def walk_once(_):
+            gate.wait()
+            return run.tick()["action"]
+        with ThreadPoolExecutor(2) as pool:
+            self.assertCountEqual(list(pool.map(walk_once, range(2))), ["issue", "advance"])
+        for _ in range(80):
+            child, = self.replacements(run, original)
+            job = run.composition.station.supervisor.job(child["invocation_id"])
+            if (job.read("journal.json") or {}).get("settled"):
+                break
+            run.tick()
+            time.sleep(.05)
+        self.assertEqual(job.read("journal.json")["settled"], "committed")
+        self.assert_accounting(run, original, 1, 1, 1, 6)
+        self.assert_accounting(run, child["invocation_id"], 1, 1, 1, 6)
 
     def test_negative_retry_evidence_and_requeue_authority_never_start(self):
         run, original = self.fixture()
@@ -241,7 +363,14 @@ class OperatorReplacement(unittest.TestCase):
         competitor = supervisor.job("inv_competing0001")
         competitor.prepare(live_order | {"invocation_id": "inv_competing0001", "retry_of": original})
         _, reply = run.cli(["call", "walk"], request)
-        self.assertEqual(reply["code"], "refused")
+        self.assertEqual(reply["code"], "replacement_ambiguous")
+        competitor.write("journal.json", {"revision": "unreadable"})
+        _, reply = run.cli(["call", "walk"], request)
+        self.assertEqual(reply["code"], "replacement_ambiguous")
+        self.assertEqual(self.replacements(run, original), [])
+        self.assertIsNone(run.records("retries")[0]["retry_invocation_id"])
+        self.assertEqual(len(run.records("invocations")), 1)
+        (competitor.dir / "journal.json").unlink()
         (competitor.dir / "order.json").unlink()
         for change in ("policy", "claimed", "hold", "stale"):
             def changed(request):
@@ -283,29 +412,36 @@ class OperatorReplacement(unittest.TestCase):
         successor = child["invocation_id"]
         third = run.command("requeue", {"invocation_id": successor, "reason": "another attempt"})
         self.assertEqual(third["attempt"], 3)
-        self.assertEqual(run.tick()["code"], "step_failed")
+        self.assertEqual(run.tick()["code"], "step_replacement_spent")
+        lanes = run.topic()["lanes"]
+        self.assertTrue(any(lane["last_invocation_id"] == successor and lane["state"] == "failed"
+                            and lane["requeue"]["attempt"] == 3 for lane in lanes))
+        self.assertEqual({row["invocation_id"]: row["state"] for row in run.records("invocations")}, {original: "failed", successor: "failed"})
         self.assertEqual(self.replacements(run, successor), [])
         self.assert_accounting(run, original, 1, 1, 1, 6)
         self.assert_accounting(run, successor, 1, 1, 1, 6)
 
     def test_restart_keeps_one_replacement_at_each_durable_boundary(self):
-        for seam in ("before_prepare", "after_prepare", "claim_reply", "dispatch_authorized", "spawned", "commit_replied"):
+        for seam in ("before_prepare", "after_prepare", "claim_reply", "dispatch_authorized", "spawned", "commit_replied", "fresh_epoch"):
             with self.subTest(seam=seam):
                 run, original = self.fixture(record=lambda root: req_record(root, ceiling=48, attempts=8))
                 self.requeue(run, original)
                 supervisor = run.composition.station.supervisor
                 prepare, claim = supervisor.prepare, supervisor.control.claim
                 fired = []
+                self.pause_identity = seam == "spawned"
+                cut = "dispatch_authorized" if seam == "fresh_epoch" else seam
 
                 def crash(point):
-                    if point == seam and not fired:
+                    if point == cut and not fired:
                         fired.append(point)
                         raise ControlUnavailable(point)
 
                 def preparation(*args, **kwargs):
                     crash("before_prepare")
-                    prepare(*args, **kwargs)
+                    result = prepare(*args, **kwargs)
                     crash("after_prepare")
+                    return result
 
                 def claim_reply(body):
                     result = claim(body)
@@ -320,26 +456,54 @@ class OperatorReplacement(unittest.TestCase):
                                                   "valid_until": offline_run.walk_expiry()})
                         if fired:
                             break
-                self.assertEqual(fired, [seam])
+                self.assertEqual(fired, [cut])
                 children = self.replacements(run, original)
                 self.assertEqual(len(children), int(seam != "before_prepare"))
-                self.restart(run)
+                authority = None
+                if seam == "fresh_epoch":
+                    root = Path(run.tmp.name)
+                    qualification = root / "GEN2_QUALIFICATION_RECORD"
+                    authority = run.composition.authority(supervisor.jobs_root, {
+                        "GEN2_QUALIFICATION_RECORD": str(qualification), "GEN2_MANIFEST": str(root / "GEN2_MANIFEST"),
+                        "GEN2_QUALIFICATION_PIN": canonical.bytes_digest(qualification.read_bytes())})
+                    self.assertNotEqual(authority.epoch, supervisor.dispatch.epoch)
+                self.restart(run, authority)
                 topic_id = run.topic()["topic_id"]
-                run.command("walk", {"topic_id": topic_id})  # observation cannot authorize a replacement
-                self.assertEqual(len(audit(run, "dispatch_authorized")), 1 + int(seam in ("dispatch_authorized", "spawned", "commit_replied")))
+                observed = run.command("walk", {"topic_id": topic_id})
+                if seam == "after_prepare":
+                    self.assertEqual(observed["code"], "live_not_authorized")
+                    self.assertIsNone(run.records("retries")[0]["retry_invocation_id"])
+                    active = run.composition.station.supervisor
+                    status = active.control.status
+                    def no_requeue(request):
+                        reply = status(request)
+                        for topic in reply["topics"]:
+                            for lane in topic["lanes"]:
+                                if lane["last_invocation_id"] == original:
+                                    lane["requeue"] = None
+                        return reply
+                    with (patch.object(active.control, "status", side_effect=no_requeue),
+                          patch.object(active.control, "claim", wraps=active.control.claim) as claim):
+                        self.assertEqual(run.tick()["code"], "step_failed")
+                    claim.assert_not_called()
+                    self.assertIsNone(run.records("retries")[0]["retry_invocation_id"])
+                self.assertEqual(len(audit(run, "dispatch_authorized")), 1 + int(cut in ("dispatch_authorized", "spawned", "commit_replied")))
                 result = run.walk()
                 child, = self.replacements(run, original)
                 if children:
                     self.assertEqual(child, children[0])
                 self.assert_accounting(run, original, 1, 1, 1, 6)
                 successor = child["invocation_id"]
-                if seam == "spawned" and result != "done":
-                    # The replacement's identity was uncertain at restart; a
-                    # stop can retain its slot, with or without settlement.
-                    self.assertTrue(result.startswith("stopped:"), result)
-                    outcomes = [r for r in audit(run, "dispatch_result") if r["evidence"]["origin"]["invocation_id"] == successor]
-                    self.assertLessEqual(len(outcomes), 1)
-                    self.assert_accounting(run, successor, 1, 1, len(outcomes), 6 * len(outcomes))
+                if seam == "spawned":
+                    self.assertEqual(observed["code"], "needs_person")
+                    self.assertEqual(result, "stopped: hold_open")
+                    invocation, = (row for row in run.records("invocations") if row["invocation_id"] == successor)
+                    self.assertEqual(invocation["state"], "outcome_unknown")
+                    self.assertIn("outcome_unknown (spawn_uncertain)", {row["cause"] for row in run.topic()["holds"]})
+                    self.assert_accounting(run, successor, 1, 1, 0, 0)
+                elif seam == "fresh_epoch":
+                    self.assertEqual(result, "stopped: step_failed")
+                    self.assert_accounting(run, successor, 1, 0, 0, 0)
                 else:
                     self.assertEqual(result, "done")
                     self.assert_accounting(run, successor, 1, 1, 1, 6)

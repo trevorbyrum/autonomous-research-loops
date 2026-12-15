@@ -729,7 +729,7 @@ class FailedEnd(LiveWorld):
         self.assertEqual(supervisor.advance(occupying, valid_until=WALK_EXPIRY), "running")
         retry = "inv_retry0002"
         replacement = dataclasses.replace(self.order("research_pass", succeed(retry), inv=retry), retry_of=MAIN)
-        supervisor.prepare(replacement, live=True)
+        self.assertIsNone(supervisor.prepare(replacement, live=True, valid_until=WALK_EXPIRY))
         self.assertEqual(supervisor.advance(retry, valid_until=WALK_EXPIRY), "cancelled")
         self.assertIsNone(supervisor.job(retry).read("spawn.json"))
         self.assertEqual(len(self.audit("dispatch_authorized")), 2)  # original and other topic only

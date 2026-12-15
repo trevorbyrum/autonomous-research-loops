@@ -90,7 +90,6 @@ class Pass:
     capture_mode: bool = False
     search_plan: tuple[str, ...] | None = None
     discovery_of: str | None = None
-    replaced_without_capture: bool = False
 
 
 @dataclass(frozen=True)
@@ -328,8 +327,12 @@ def _capture_reason(inventory: Inventory) -> str | None:
         return "legacy historical capture unknown"
     if any(o.unbound for o in inventory.observations):
         return "discovery attribution missing"
+    # Proposal-only work owes no discovery until a plan commits.
     if any((p.kind in ("research_pass", "discovery", "delegate") or p.search_plan is not None)
-           and not p.replaced_without_capture and not _accounted(p, inventory) for p in inventory.passes):
+           and not (p.capture_mode and p.kind == "research_pass" and p.state in ("failed", "cancelled")
+                    and p.search_plan is None and not _descendants(p, inventory)
+                    and not any(o.invocation_id == p.invocation_id for o in inventory.observations))
+           and not _accounted(p, inventory) for p in inventory.passes):
         return "invocation capture missing"
     if any(not _captured(o, inventory) for o in inventory.observations):
         return "capture partial or unknown"

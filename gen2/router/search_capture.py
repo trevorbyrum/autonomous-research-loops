@@ -58,26 +58,6 @@ def bind(core, inv, now):
                 "payload_digest": receipts[0]["payload_digest"]}, topic_id=inv["topic_id"], invocation_id=inv["invocation_id"])
 
 
-def replaced_without_capture(read, invs, audits, plans, observations, receipts):
-    """Only a charged, known-ended failure with a committed operator replacement owes no capture."""
-    ended = {row["invocation_id"] for row in audits if row["kind"] == "dispatch_result"
-             and row["detail"].get("trial_stopped") is False and row["detail"]["evidence"].get("confirmed_end") is True
-             and row["detail"]["evidence"].get("rejection") is None}
-    touched = {row["invocation_id"] for row in (*observations, *receipts)}
-    touched.update(inv[k] for inv in invs.values() for k in ("parent_invocation_id", "requested_by_invocation_id"))
-    replaced = set()
-    for retry in read("retries"):
-        old, new = retry["invocation_id"], retry["retry_invocation_id"]
-        if (retry["requested_by"], retry["attempt"]) != ("operator", 2) or old in touched or old not in ended or new not in ended or new not in plans:
-            continue
-        original, successor = invs[old], invs[new]
-        if ((original["kind"], original["state"], original["unknown_episode"]) == ("research_pass", "failed", 0)
-                and successor["kind"] == original["kind"] and successor["unknown_episode"] == 0
-                and context(original) == context(successor)):
-            replaced.add(old)
-    return replaced
-
-
 def resolve(read, modes):
     """Return typed pass expectations and per-observation attribution; absent/ambiguous proof stays unknown."""
     invs = {i["invocation_id"]: i for i in read("invocations")}
@@ -99,12 +79,10 @@ def resolve(read, modes):
             receipt = next(r for r in receipts if r["invocation_id"] == source and r["operation_kind"] == "final_outcome")
             if (detail.get("source_operation"), detail.get("payload_digest")) == (receipt["operation_id"], receipt["payload_digest"]) and all(inv[k] == invs[source][k] for k in PINS[:-1]):
                 bindings[iid] = source
-    observations = list(read("search_observations"))
-    replaced = replaced_without_capture(read, invs, audits, plans, observations, receipts)
     passes = tuple(a.Pass(iid, i["kind"], i["state"], i["parent_invocation_id"], bool(modes.get(i["config_bundle_hash"])),
-                         tuple(p["proposal_id"] for p in plans[iid]["proposals"]) if iid in plans else None, bindings.get(iid), iid in replaced) for iid, i in invs.items())
+                         tuple(p["proposal_id"] for p in plans[iid]["proposals"]) if iid in plans else None, bindings.get(iid)) for iid, i in invs.items())
     attribution = {}
-    for obs in observations:
+    for obs in read("search_observations"):
         iid, request = obs["invocation_id"], obs["request"]
         source = bindings.get(iid)
         owned = {}

@@ -127,6 +127,10 @@ class RecorderMissing(Exception):
     """A purpose whose evidence a recorder must write has none installed on this station."""
 
 
+class ReplacementAmbiguous(ValueError):
+    """The station cannot establish that this is the only replacement order."""
+
+
 class Held(Waiting):
     """The chokepoint made no router call (Supervisor._call): the job the
     request is for is stalled on an open incident ("stalled"), or settled
@@ -203,7 +207,35 @@ class Supervisor:
         status = self.control.invocation_status({"capability_id": grant["capability_id"], "invocation_id": order["invocation_id"]})
         return status.get("state") == "failed" and status.get("unknown_episode") == 0 and not status.get("topic_paused")
 
-    def prepare(self, order: WorkOrder, *, live: bool = False) -> None:
+    @staticmethod
+    def pending_requeue(topic, base, attempt=2):
+        return not (topic.get("paused_at") or topic.get("holds")) and any(
+            (lane["last_invocation_id"], lane["state"], lane["requeue_hold"], lane["requeue"]) ==
+            (base, "failed", None, {"attempt": attempt, "requested_by": "operator", "claimed_by": None}) for lane in topic.get("lanes", ()))
+
+    def _live_permission(self, valid_until):
+        return instants.is_utc_instant(valid_until) and not instants.walk_permission(instants.utc_instant_ns(valid_until), instants.utc_instant_ns(self._now()))
+
+    def _replacement_claimable(self, topic_id, base, *, replay=None):
+        status = self.control.status({"topic_id": topic_id})
+        if status.get("status") != "ok":
+            return False
+        topic = status["topics"][0]
+        return self.pending_requeue(topic, base) or (replay is not None and any(
+            lane["last_invocation_id"] == replay for lane in topic["lanes"]))  # the Router checks exact claim replay
+
+    def replacement_order(self, base, successor):
+        found = None
+        for entry in jobs.entries(self.jobs_root):
+            order = entry.order or {}
+            if entry.name == "job-" + successor and entry.kind == jobs.VALID and order.get("retry_of") == base:
+                found = order
+            elif (entry.kind == jobs.CORRUPT and (not order or order["invocation_id"] == base)
+                    or order.get("retry_of") == base or entry.name == "job-" + successor and entry.kind != jobs.PRE_PREPARE):
+                raise ReplacementAmbiguous("ambiguous replacement order")
+        return found
+
+    def prepare(self, order: WorkOrder, *, live: bool = False, valid_until: str | None = None) -> str | None:
         """Make the order durable under its job handle (the claim is sent from
         the stored order, so a restart re-sends the same claim, L-8). An order
         pins a recorded config bundle: one the resolver does not know raises
@@ -219,15 +251,25 @@ class Supervisor:
         if self._policies is not None:
             self._policies(order.config_bundle_hash)
         job = self.job(order.invocation_id)
-        job.prepare({**asdict(order), "command": list(order.command), "env": dict(order.env),
-                     "reservation": None if order.reservation is None else dict(order.reservation),
-                     **({"live": True, "plan": plan} if live else {})})   # one atomic write: live intent and its plan are inseparable from the order
-        if live and job.read("docker-plan.json") is None:
-            job.write("docker-plan.json", plan)   # the backend's copy; the start gate re-materializes it from the order if a crash lost it
+        base = order.retry_of if live else None
+        # Competing preparations for one base share its lock, including the last permission check before publication.
+        with self._exclusive({"invocation_id": base}) if base else contextlib.nullcontext():
+            if base and self.replacement_order(base, order.invocation_id) is None:
+                if not self._replacement_claimable(order.topic_id, base):
+                    return "step_failed"
+                if not self._live_permission(valid_until):
+                    return "live_not_authorized"
+            job.prepare({**asdict(order), "command": list(order.command), "env": dict(order.env),
+                         "reservation": None if order.reservation is None else dict(order.reservation),
+                         **({"live": True, "plan": plan} if live else {})})   # one atomic write: live intent and its plan are inseparable from the order
+            if live and job.read("docker-plan.json") is None:
+                job.write("docker-plan.json", plan)   # the backend's copy; the start gate re-materializes it from the order if a crash lost it
 
     def submit(self, order: WorkOrder, *, live: bool = False, valid_until: str | None = None) -> str:
-        self.prepare(order, live=live)
-        return self.advance(order.invocation_id, valid_until=valid_until if live else None)
+        try:
+            return self.prepare(order, live=live, valid_until=valid_until) or self.advance(order.invocation_id, valid_until=valid_until if live else None)
+        except Busy as busy:
+            return str(busy)
 
     def recover(self) -> dict[str, str]:
         """Resume each job under its lock without refilling spent budgets (L-6; Astra 1c A5)."""
@@ -829,6 +871,12 @@ class Supervisor:
         for context in ("retry_of", "reservation"):  # the stored order's scheduling context, whatever the kind: the router judges it
             if order.get(context) is not None:
                 request[context] = order[context]
+        if order.get("live") and (base := order.get("retry_of")):
+            if self.replacement_order(base, order["invocation_id"]) != order or not self._replacement_claimable(
+                    order["topic_id"], base, replay=order["invocation_id"]):
+                raise Waiting("step_failed")
+            if not self._live_permission(self._valid_until.get()):
+                raise Waiting("live_not_authorized")
         grant = self._call(job, journal, "claim", request)
         self._fault("claimed")
         if grant["status"] not in ("granted", "replayed"):

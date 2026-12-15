@@ -70,6 +70,30 @@ class AccountingTest(unittest.TestCase):
         self.assertIsNone(a.candidate_units(replace(inv, observations=(), retrievals=(), links=())).retrieved_records.value)
         self.assertEqual(a.saturation_passes(replace(inv, observations=())), ())
 
+    def test_ended_proposal_only_pass_owes_no_capture_without_a_retry(self):
+        proposal = a.Pass("proposal", "research_pass", "failed", capture_mode=True)
+        complete_search = complete()
+        for state in ("failed", "cancelled"):
+            inv = replace(complete_search, passes=(*complete_search.passes, replace(proposal, state=state)))
+            self.assertEqual(a.candidate_units(inv).retrieved_records.value, 1)
+            self.assertEqual(a.window_standings(inv)[-1], a.WindowStanding("proposal", "ineligible", "invocation failed or cancelled"))
+            self.assertEqual(a.saturation_passes(inv), ("p",))
+        for unsafe in (replace(proposal, capture_mode=False), replace(proposal, kind="delegate"),
+                       replace(proposal, kind="discovery"), replace(proposal, state="running"),
+                       replace(proposal, search_plan=("owed",))):
+            self.assertIsNone(a.candidate_units(replace(inv, passes=(*complete_search.passes, unsafe))).retrieved_records.value)
+        direct = replace(complete_search.observations[0], invocation_id="proposal", observation_id="partial",
+                         completeness="partial", page_outcome="limit_reached")
+        for obs in (direct, replace(direct, unbound=True)):
+            units = a.candidate_units(replace(inv, observations=(*inv.observations, obs)))
+            self.assertIsNone(units.retrieved_records.value)
+            self.assertEqual(units.retrieved_records.known_ids, {"r"})
+        descendant = replace(direct, invocation_id="child", completeness="complete", page_outcome="exhausted", result_count=0)
+        child = a.Pass("child", "delegate", "committed", "proposal")
+        self.assertIsNone(a.candidate_units(replace(inv, passes=(*inv.passes, child),
+                                                  observations=(*inv.observations, descendant))).retrieved_records.value)
+        self.assertIsNone(a.candidate_units(replace(inv, history="legacy_unknown")).retrieved_records.value)
+
     def test_repeating_search_earns_no_window(self):
         inv = complete()
         inv = replace(inv, passes=inv.passes + (a.Pass("p2", "research_pass", "committed"),),
