@@ -543,7 +543,7 @@ layer → commit receipt).
 are literal `passed: true` with a receipt pin. The DEBT-004 row is exactly `{"name": "DEBT-004", "passed": false}`: no receipt key, no other key. Its `experiment` object has exactly the keys `invocation_id`, `topic_id`, `config_bundle_hash` and
 `not_before`, each a non-empty string. Its policy has `max_attempts` 1 and `ceiling_minor_units` equal to `upper_minor_units` (one U). `policy.deadline_at` is the end of the window. The `credential_ref` names a disposable login session.
 
-**Egress profile.** A real-route record's plan names the approved egress bridge (`egress_network_id`, `egress_name`, `egress_subnet`, `egress_gateway`) and the relay's resolver (`egress_dns`, one IPv4 literal, neither loopback nor unspecified; N10 revision 4, pending Trevor).
+**Egress profile.** A real-route record's plan names the approved egress bridge (`egress_network_id`, `egress_name`, `egress_subnet`, `egress_gateway`) and the relay's resolver (`egress_dns`, one IPv4 literal, neither loopback nor unspecified; N10 revision 4, 2026-12-10).
 The values come from the approval row, never from defaults. The resolver applies to the real relay create only. A real plan missing any of them is refused before any Docker action; a fixture-route record carries none.
 
 **Manifest.** The deployment manifest claims `qualification_state: "rejection_experiment"`. The record and manifest must agree on route and on this state. The backend refuses a plan whose experiment marking differs from its manifest's state.
@@ -570,7 +570,7 @@ transport failure, an unknown or ambiguous end, a classified rejection the Route
 consumes the attempt, and ends the experiment. A further attempt needs a new record, a new authorization, a new engine process and a new send release. Unknown or ambiguous ends keep §4.1's fixed-U stop.
 
 **After a pass.** The route stays blocked under §4.1 and DEBT-053. A qualified real record may carry `DEBT-004 passed: true` only with the pin of the verifier's accepted receipt. Every real origin carries `qualification_ref`, the byte pin of the
-loaded record. Remediation releases the rejection only for the exact approved manifest, credential and qualification pins; a changed pin stays blocked.
+loaded record. Remediation releases the rejection only for the exact approved manifest, credential and qualification pins. A changed pin stays blocked. For topic 1 only, seal the experiment store permanently with its rejection and charge, and use a fresh store only after the reviewed DEBT-053 procedure passes for the exact new manifest, credential and qualification pins.
 
 ---
 
