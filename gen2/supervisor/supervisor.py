@@ -16,7 +16,7 @@ from typing import Callable, Mapping
 
 from gen2.core import canonical, instants
 from gen2.core.control import ControlUnavailable
-from gen2.core.evidence_media import EVIDENCE, EVIDENCE_MEDIA
+from gen2.core.evidence_media import EVIDENCE, EVIDENCE_MEDIA, evidence_name
 from gen2.supervisor import jobs
 from gen2.supervisor import docker_cli
 from gen2.supervisor.authority import authenticated_end, matching_completion
@@ -28,10 +28,7 @@ SELF_REPORT = "status.json"      # an agent's own claim about itself: recorded, 
 DECLARED_DIGEST = "declared-digest"
 LAUNCHER = (sys.executable, str(Path(__file__).with_name("jobshim.py")))
 TERMINAL = ("committed", "failed", "cancelled")
-# Refusals of a lifecycle write that no retry can change: another fact is already recorded under the write-once key,
-# or the router does not know this capability for this invocation. They stop at once rather than spend the budget.
-# "kind/purpose" keys (the order's GEN2_PURPOSE itself) whose result may not reach the router before the station's
-# recorder has written its evidence (2e2 design, T12-B). A key here without an installed recorder refuses at prepare.
+# These purposes need an installed recorder before preparing or delivering a result (T12-B).
 RECORDED = frozenset({"discovery/search", "verification/verify", "checkpoint/dossier"})
 FINAL_REFUSALS = frozenset({"transition_conflict", "reconciliation_conflict", "cancel_conflict",
                             "unknown_invocation", "capability_invalid", "capability_invocation_mismatch"})
@@ -734,11 +731,8 @@ class Supervisor:
         self._retain(job, order, journal)
 
     def _stage_output(self, order: dict, job: jobs.Job, journal: dict) -> dict:
-        """Stage the job's outcome.json. A verification job's receipts name the verifier's own capability, which is minted at the claim,
-        after the order was fixed, and must never reach the job: the supervisor, which holds the grant, fills that one field on
-        `verification_receipts` before staging and hashing. A receipt that already names another capability refuses the output; every
-        other kind, and an outcome with nothing to fill, is staged byte for byte as the job wrote it. `original` is the job's own digest,
-        which is what a declared digest is checked against."""
+        """Stage the outcome, binding verification receipts to the supervisor-held capability.
+        Refuse a receipt naming another capability and check declarations against the original bytes."""
         if order["kind"] != "verification":
             return self.spool.collect(order["topic_id"], job.scratch, OUTPUT, "application/json")
         raw = read_scratch(job.scratch, OUTPUT, self.spool.max_artifact_bytes)
@@ -760,20 +754,15 @@ class Supervisor:
         return {"status": "present", "ref": self.spool.stage(order["topic_id"], data, "application/json"), "detail": None,
                 "original": canonical.bytes_digest(raw["data"])}
 
-    def _evidence(self, order: dict, job: jobs.Job) -> list[dict]:
-        """Stage the files a job set aside, at every observed end, as `evidence-<sha256><ext>` (core.evidence_media): at most MAX_EVIDENCE and
-        MAX_EVIDENCE_BYTES, each listed only if its bytes hash to the digest in its name. The job names no path and the extension fixes the
-        media type; these are the only refs its outcome may add. A mismatched file is staged (collect stages before the comparison) but
-        never listed, and so is one whose bytes the topic's spool already holds under another media type (a conflict, not an error)."""
+    def _evidence(self, order: dict, job: jobs.Job, *, exclude: frozenset[str] = frozenset()) -> list[dict]:
         try:
-            names = sorted(entry.name for entry in Path(job.scratch).iterdir() if EVIDENCE.match(entry.name))[:MAX_EVIDENCE]
+            names = sorted(entry.name for entry in job.scratch.iterdir() if entry.name not in exclude and EVIDENCE.match(entry.name))[:MAX_EVIDENCE]
         except OSError:
             return []
         refs, total = [], 0
         for name in names:
             digest, extension = EVIDENCE.match(name).groups()
             try:
-                # Runner streams may be empty. Reserve that digest for their shared media type.
                 found = self.spool.collect(order["topic_id"], job.scratch, name, EVIDENCE_MEDIA[extension], allow_empty=extension == ".bin")
             except SpoolConflict:
                 continue
@@ -784,9 +773,31 @@ class Supervisor:
                 refs.append(found["ref"])
         return refs
 
+    def _handoff(self, topic: str, scratch: Path, refs: list[dict]) -> dict | None:
+        try:
+            for ref in refs:
+                digest, size, media = (ref[key] for key in ("content_hash", "size_bytes", "media_type"))
+                if len(refs) > 31 or set(ref) != {"content_hash", "size_bytes", "media_type"} or not DIGEST.fullmatch(digest) or type(size) is not int:
+                    break
+                found = read_scratch(scratch, evidence_name(digest, media), self.spool.max_artifact_bytes)
+                if found["status"] == "absent":
+                    return _refusal("payload_missing", digest)
+                data = found["data"] or b""
+                if found["status"] == "refused" or (canonical.bytes_digest(data), len(data)) != (digest, size):
+                    break
+                self.spool.stage(topic, data, media)
+            else:
+                return None
+        except (KeyError, OSError, TypeError, ValueError, SpoolConflict, SpoolFull):
+            pass
+        return _refusal("payload_invalid", "backend evidence could not be staged as named")
+
     def _named(self, order: dict, collected: dict) -> list[dict]:
-        """The job's staged evidence its outcome names (a dict equal to a staged ref, anywhere in the document); nothing else is added."""
-        staged = {ref["content_hash"]: ref for ref in collected.get("evidence", [])}
+        refs = collected.get("evidence", [])
+        if order.get("live"):
+            named = frozenset(evidence_name(ref["content_hash"], ref["media_type"]) for ref in refs)
+            refs = self._evidence(order, self.job(order["invocation_id"]), exclude=named) + refs
+        staged = {ref["content_hash"]: ref for ref in refs}
         data = self.spool.read(collected["result"]["content_hash"], topic_id=order["topic_id"]) if staged else None
         if data is None:
             return []
@@ -828,11 +839,10 @@ class Supervisor:
         self._retain(job, order, journal)
 
     def _retain(self, job: jobs.Job, order: dict, journal: dict) -> None:
-        """Stage the kept observation's execution record, then keep the end as
-        collected: retained until it is delivered (C-10)."""
+        """Retain the observation and its execution record until delivery (C-10)."""
         seen = journal["observing"]
         record = self._record(order, seen["method"], seen["observation"])
-        journal["collected"] = {"observation": seen["observation"], "result": seen["result"], "record": record, "evidence": self._evidence(order, job),
+        journal["collected"] = {"observation": seen["observation"], "result": seen["result"], "record": record, "evidence": [] if order.get("live") else self._evidence(order, job),
                                 **({"terminated": seen["terminated"]} if seen.get("terminated") else {})}
         del journal["observing"]
         self._wrote(journal)
@@ -898,9 +908,8 @@ class Supervisor:
         grant = self._grant(job, order, journal)
         status = self._status(job, journal, grant)
         state = status["state"]
-        if state in (*TERMINAL, "result_ready"):
-            self._record_dispatch(job, journal, grant, journal.get("collected"), terminal=state in TERMINAL)
         if state in TERMINAL:
+            self._record_dispatch(job, journal, grant, journal.get("collected"), terminal=True)
             return self._settle(job, journal, state)
         step = {"admitted": self._admitted, "launching": self._launching, "running": self._running,
                 "result_ready": self._result_ready, "outcome_unknown": self._unknown}[state]
@@ -1039,9 +1048,6 @@ class Supervisor:
         return instants.walk_permission(expiry, now)
 
     def _live_gate(self, job, order, journal, grant) -> str | None:
-        """A live child starts only with an authority wired, this call's permission, and the Router's authorization of THIS dispatch (the
-        slot, the route-wide rejection block, the trial stop, the ceiling and the attempts). Expiry leaves the job pending. Other Router
-        refusals cancel the job. A replayed authorization grants no second send. Returns None to go on."""
         if self.dispatch is None:
             refuse_live_profile()
         valid_until = self._valid_until.get()
@@ -1069,28 +1075,34 @@ class Supervisor:
             self._fault("dispatch_authorized")   # the Router holds the intent; the start has not happened
         return None
 
-    def _record_dispatch(self, job, journal, grant, collected, *, terminal: bool = False) -> None:
-        """After the backend's end is collected and before any terminal transition, record the result under the same authorization. The cost
-        is whatever the authority supplies (unknown today: the Router then charges the configured worst case and stops the trial)."""
+    def _record_dispatch(self, job, journal, grant, collected, *, terminal: bool = False) -> bool:
         dispatch = journal.get("dispatch")
         if not dispatch or dispatch.get("recorded") or journal.get("unlaunched"):
-            return
-        if not collected or not authenticated_end(job, docker_cli._read(job, "docker-plan.json"), collected):
+            return bool(dispatch and journal.get("refused"))
+        complete = authenticated_end(job, docker_cli._read(job, "docker-plan.json"), collected)
+        if not complete:
             self._backend_wait(job, journal, terminal=terminal)
+        refs = complete.get("refs", [])
+        if not journal.get("refused") and collected.get("evidence", []) != refs:
+            if refusal := self._handoff(grant["topic_id"], job.scratch, refs):
+                journal["refused"] = refusal
+            else:
+                collected["evidence"] = refs
+            self._save(job, journal)
         reply = self._call(job, journal, "record_dispatch_result", {
             "capability_id": grant["capability_id"], "invocation_id": grant["invocation_id"], "run_id": dispatch["run_id"], "attempt": dispatch["attempt"],
             "admission_ref": dispatch["admission_ref"], "evidence_ref": collected["record"]["content_hash"]})
         if reply.get("status") not in ("recorded", "replayed"):
             self._incident(job, journal, "dispatch_result_unrecorded", reason=reply.get("reason"))
             raise Waiting("stalled")
-        dispatch.update(recorded=True, current_end=reply.get("trial_stopped") is False)
+        if refused := reply.get("refusal"):
+            journal["refused"] = refused
+        dispatch.update(recorded=True, current_end=reply.get("trial_stopped") is False and not refused)
         self._save(job, journal)
+        return bool(refused)
 
     def _await_identity(self, job: jobs.Job, grace: float) -> dict:
-        """Wait, within `grace`, for a launcher to record its identity. Before
-        it takes the lock a launcher looks unstarted, so that is final only
-        for a launcher this process started and has seen end; a start found
-        after a restart is given the grace (jobs.Job.lookup)."""
+        """Wait for identity or an observed launcher exit, giving a recovered start the full grace."""
         deadline = time.monotonic() + grace
         child = self._children.get(job.handle)
         while True:
@@ -1116,11 +1128,7 @@ class Supervisor:
         return self._end(job, order, journal, grant, "failed", self._unrun("never_started", "the deadline passed before the launcher started"), "job_handle_lookup")
 
     def _pending(self, job: jobs.Job, order: dict, journal: dict, purpose: str, **facts) -> dict:
-        """The request an end or a reconciliation sends, fixed once: its facts
-        and observation are kept in the journal before its execution record is
-        staged, and the staged record with them, so a retry — after a failed
-        write or a lost reply — sends the identical request (a changed one
-        would be a conflict, not a replay: C-5, L-4; Astra 1c review A4)."""
+        """Keep the end or reconciliation request and its staged record stable across retries (C-5, L-4; Astra 1c A4)."""
         pending = journal.get("pending")
         if pending is None or pending["purpose"] != purpose:
             pending = journal["pending"] = {"purpose": purpose, "record": None, **facts}
@@ -1160,7 +1168,8 @@ class Supervisor:
         observation = collected["observation"]
         if observation["descendants"]["handling"] == "unconfirmed":  # capacity is not released on an unconfirmed group (L-7)
             return self._enter_unknown(job, order, journal, grant, status, "termination_unconfirmed")
-        self._record_dispatch(job, journal, grant, collected)
+        if self._record_dispatch(job, journal, grant, collected) and not status["cancel_requested"]:
+            return self._refuse_handoff(job, order, journal, grant, observation)
         facts = {"end_evidence_ref": collected["record"]["content_hash"]}
         if status["cancel_requested"] or observation["findings"]:
             self._settle_delegates(order)
@@ -1189,9 +1198,7 @@ class Supervisor:
         return key if key and (key in RECORDED or key in self.recorders) else None
 
     def _recording(self, job, order, journal, grant, collected) -> str | None:
-        """Run the order's recorder before its result goes to the router: replayable, not exactly once (Astra T12 F2). Every durable
-        effect has a stable identity of its own, so a repeat after a crash adds nothing. Each run draws a write attempt first, so a
-        crash does not refund it; past them the result is not committed (_unrecorded). Returns the job's end, or None once recorded."""
+        """Run the replayable recorder before delivery, charging each attempt before execution (T12 F2)."""
         key = self._recorder_key(order)
         if key is None or journal.get("recorded"):
             return None
@@ -1212,14 +1219,17 @@ class Supervisor:
         return None
 
     @staticmethod
-    def _unrecorded(observation: dict) -> dict:
-        """The fail-closed end of a result whose recording is missing: the result stays retained and uncommitted, the operator
-        requeues. One place, for both routes (the ordinary exhaustion and the reconciled result). The finding is the existing
-        `result_rejected` class with the reason in the output detail: a class of its own is a schema change outside this lane."""
-        return {**observation, "findings": ["result_rejected"], "output": {**observation["output"], "detail": "result_not_recorded"}}
+    def _unrecorded(observation: dict, reason: str = "result_not_recorded") -> dict:
+        """Keep the rejected result uncommitted, with its reason in the execution record."""
+        return {**observation, "findings": ["result_rejected"], "output": {**observation["output"], "detail": reason}}
+
+    def _refuse_handoff(self, job, order, journal, grant, observation):
+        return self._end(job, order, journal, grant, "failed", self._unrecorded(observation, "named_evidence_refused"), "exit_observed")
 
     def _result_ready(self, job, order, journal, grant, status) -> str:
         collected = journal["collected"]
+        if self._record_dispatch(job, journal, grant, collected):
+            return self._refuse_handoff(job, order, journal, grant, collected["observation"])
         envelope = journal.get("envelope")
         if envelope is None:
             envelope = self._envelope(order, grant, collected, status["state_revision"])
@@ -1257,9 +1267,7 @@ class Supervisor:
         return self._unknown(job, order, journal, grant, self._status(job, journal, grant))
 
     def _unknown(self, job, order, journal, grant, status) -> str:
-        """Reconcile the current episode from what the job's handle finds (and
-        what this supervisor already collected from it); what cannot be
-        established stays unknown under the episode's hold (L-4)."""
+        """Reconcile from the job's handle and retained evidence, keeping unconfirmed ends under the episode's hold (L-4)."""
         cancel = status["cancel_requested"] is not None
         view = job.lookup()
         if view["verdict"] == "exited" and not journal.get("collected"):
@@ -1321,7 +1329,8 @@ class Supervisor:
             collected = journal.get("collected")
             if (journal.get("dispatch") or (plan is not None and collected is not None)) and not authenticated_end(job, plan, collected):
                 self._unresolved(job, journal, status, "backend end not authenticated")
-            self._record_dispatch(job, journal, grant, collected)
+            if self._record_dispatch(job, journal, grant, collected) and resolution == "found_result":
+                resolution, observation, digest = "confirmed_failed", self._unrecorded(observation, "named_evidence_refused"), None
         if resolution in ("confirmed_failed", "terminated_group"):
             self._settle_delegates(order)
         pending = self._pending(job, order, journal, purpose, resolution=resolution, method=method, observation=observation, identity=identity, digest=digest)

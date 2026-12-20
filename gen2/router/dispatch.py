@@ -302,6 +302,11 @@ class Dispatch:
                 require(intent is not None and intent["audit_event_id"] == req["admission_ref"], "dispatch_origin_invalid")
                 original = intent["detail"]
                 require((req["run_id"], req["attempt"], doc["origin"]) == (original["run_id"], original["attempt"], original["origin"]), "dispatch_origin_invalid")
+                if any(ref["content_hash"] != req["evidence_ref"] and
+                       (stored := self._core._one("artifacts", {"content_hash": ref["content_hash"]})) is not None
+                       and stored["media_type"] != ref["media_type"] for ref in refs):
+                    doc.update(artifacts=[ref for ref in refs if ref["content_hash"] == req["evidence_ref"]],
+                               refusal={"status": "refused", "reason": "payload_invalid", "detail": "artifact media conflict"})
                 prior = next((r for r in self._facts("dispatch_result") if r["invocation_id"] == inv["invocation_id"]), None)
                 if prior is not None:
                     require(prior["detail"]["evidence"] == doc, "dispatch_result_conflict")
@@ -311,7 +316,9 @@ class Dispatch:
                 charge = actual if known_cost else original["upper_minor_units"]
                 stopped = not known_end or charge > original["upper_minor_units"]
                 response = {"charge_state": "actual" if known_cost else "worst_case", "trial_stopped": stopped}
-                self._register(current, refs, now)
+                if "refusal" in doc:
+                    response["refusal"] = doc["refusal"]
+                self._register(current, doc["artifacts"], now)
                 if rejection is not None:
                     observation, evidence = rejection
                     require(instant(observation["observed_at"]) <= instant(now), "dispatch_origin_invalid")

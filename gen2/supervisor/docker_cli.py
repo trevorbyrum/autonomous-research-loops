@@ -523,6 +523,8 @@ class DockerCLI:
             usage = "recorded"
         except LiveProfileRefused:
             usage = "refused"
+        require(len({(ref["content_hash"], ref["media_type"]) for ref in refs}) ==
+                len({ref["content_hash"] for ref in refs}), "collection_media_conflict")
         self._command(("rm", relay))
         self._command(("network", "rm", network))
         require(self.job.create("docker-complete.json", {"origin": self.plan["origin"], "refs": refs, "disposition": disposition, "usage": usage}), "backend_already_complete")   # create-only: an existing end fact is retained

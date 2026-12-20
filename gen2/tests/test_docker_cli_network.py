@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from gen2.app.live import ScratchBatch
+from gen2.core.canonical import bytes_digest
 from gen2.supervisor import docker_cli as d
 from gen2.supervisor.isolation import LiveProfileRefused
 from gen2.supervisor.spool import Spool
@@ -17,6 +19,14 @@ from gen2.tests.test_docker_cli import CID, GENERATION, NET, DockerBoundaryFixtu
 from gen2.tests.test_rejection import ROW, jl
 
 EGRESS = {"name": "example-egress", "subnet": "192.0.2.0/29", "gateway": "192.0.2.1", "dns": "198.51.100.53"}
+
+
+def artifact(data, media, kind=None):
+    return {"content_hash": bytes_digest(data), "size_bytes": len(data), "media_type": media}
+
+
+def collected(kind):
+    return artifact(kind.encode(), "application/x-ndjson" if kind == "access" else "application/json")
 
 
 class DockerNetworkBoundary(DockerBoundaryFixture, unittest.TestCase):
@@ -147,7 +157,7 @@ class DockerNetworkBoundary(DockerBoundaryFixture, unittest.TestCase):
                 def collect(*args, **kwargs):
                     if kwargs["kind"] == "fixture":
                         return actual_batch.collect(*args, **kwargs)
-                    return {"content_hash": "sha256:" + CID}
+                    return collected(kwargs["kind"])
                 def end(cid, role="runner"):
                     if role == "fixture":
                         return actual_end(cid, role)
@@ -179,7 +189,7 @@ class DockerNetworkBoundary(DockerBoundaryFixture, unittest.TestCase):
                 stack.enter_context(mock.patch.object(d.jobs, "members", return_value=[] if reason == "backend_unsupervised" else [os.getpid()]))
                 batch.held = {"access": b"", "events": b"", "fixture": b'{"v":1,"requests":[{"model":"gpt-6.1-terra"}]}'}
                 batch.collect.side_effect = collect
-                batch.stage.return_value = {"content_hash": "sha256:" + CID}
+                batch.stage.side_effect = artifact
                 actions = {"create_auxiliary": [CID, relay], "start": None, "end": end, "network": [NET], "endpoint": None, "create_runner": CID,
                            "inspect": [live, connected, {"NetworkSettings": {"Networks": {}}}, final], "contain": contain, "runtime": None, "close_admission": None,
                            "drain": None if reason != "relay_drain" else LiveProfileRefused("relay_drain"), "logs": (b"events", b"diagnostics"), "_command": command}
@@ -304,8 +314,8 @@ class DockerNetworkBoundary(DockerBoundaryFixture, unittest.TestCase):
         if batch is None:
             batch = mock.Mock()
             batch.held = {"access": b"", "events": b"", "judgment": b'{"judgment_version": "x"}'}
-            batch.collect.side_effect = collect or (lambda *a, **k: {"content_hash": "sha256:" + CID})
-            batch.stage.return_value = {"content_hash": "sha256:" + CID}
+            batch.collect.side_effect = collect or (lambda *a, kind, **k: collected(kind))
+            batch.stage.side_effect = artifact
         relay_end = cli.end
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(d.jobs, "members", return_value=[os.getpid()]))
@@ -426,6 +436,19 @@ class DockerNetworkBoundary(DockerBoundaryFixture, unittest.TestCase):
                     error, *_ = self.real_run(cli, egress, relay, record)
                 self.assertIsInstance(error, LiveProfileRefused)
                 self.assertEqual((self.job.dir / "docker-complete.json").read_text(), raw)
+
+    def test_cross_media_refs_are_refused_before_completion_is_published(self):
+        cli, egress, relay, record = self.real_world()
+        answer = b'{"judgment_version": "x"}'
+        (self.root / "out" / GENERATION / "judgment.json").write_bytes(answer)
+        (self.root / "evidence" / GENERATION / "access.jsonl").write_bytes(jl(ROW))
+        self.job.scratch.mkdir(exist_ok=True)
+        error, _, _, contained = self.real_run(cli, egress, relay, record,
+            batch=ScratchBatch(self.job.scratch), logs=(answer, b""), code=0)
+        self.assertIsInstance(error, LiveProfileRefused)
+        self.assertEqual(str(error), "collection_media_conflict")
+        contained.assert_called_once()
+        self.assertIsNone(self.job.read("docker-complete.json"))
 
     def test_a_failed_exit_never_opens_the_answer_file(self):
         cli, egress, relay, record = self.real_world()

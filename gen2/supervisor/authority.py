@@ -226,6 +226,8 @@ class QualifiedAuthority:
                 return None
             doc = {"origin": origin, "admission_ref": admission_ref, "evidence_ref": evidence_ref, "confirmed_end": True,
                    "actual_minor_units": None, "artifacts": [*complete.get("refs", []), record]}
+            if refusal := journal.get("refused"):
+                doc.update(artifacts=[record], refusal=refusal)
             if complete.get("disposition", {}).get("disposition") == "credentials_rejected":
                 rejection = self._rejection(job, plan, record, order_topic=plan["origin"]["topic_id"])
                 if rejection is None:
