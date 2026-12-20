@@ -754,7 +754,7 @@ class Supervisor:
         return {"status": "present", "ref": self.spool.stage(order["topic_id"], data, "application/json"), "detail": None,
                 "original": canonical.bytes_digest(raw["data"])}
 
-    def _evidence(self, order: dict, job: jobs.Job, *, exclude: frozenset[str] = frozenset()) -> list[dict]:
+    def _evidence(self, topic_id: str, job: jobs.Job, *, exclude: frozenset[str] = frozenset()) -> list[dict]:
         try:
             names = sorted(entry.name for entry in job.scratch.iterdir() if entry.name not in exclude and EVIDENCE.match(entry.name))[:MAX_EVIDENCE]
         except OSError:
@@ -763,7 +763,7 @@ class Supervisor:
         for name in names:
             digest, extension = EVIDENCE.match(name).groups()
             try:
-                found = self.spool.collect(order["topic_id"], job.scratch, name, EVIDENCE_MEDIA[extension], allow_empty=extension == ".bin")
+                found = self.spool.collect(topic_id, job.scratch, name, EVIDENCE_MEDIA[extension], allow_empty=extension == ".bin")
             except SpoolConflict:
                 continue
             if found["ref"] is not None and found["ref"]["content_hash"] == "sha256:" + digest:
@@ -793,11 +793,7 @@ class Supervisor:
         return _refusal("payload_invalid", "backend evidence could not be staged as named")
 
     def _named(self, order: dict, collected: dict) -> list[dict]:
-        refs = collected.get("evidence", [])
-        if order.get("live"):
-            named = frozenset(evidence_name(ref["content_hash"], ref["media_type"]) for ref in refs)
-            refs = self._evidence(order, self.job(order["invocation_id"]), exclude=named) + refs
-        staged = {ref["content_hash"]: ref for ref in refs}
+        staged = {ref["content_hash"]: ref for ref in collected.get("evidence", [])}
         data = self.spool.read(collected["result"]["content_hash"], topic_id=order["topic_id"]) if staged else None
         if data is None:
             return []
@@ -842,7 +838,7 @@ class Supervisor:
         """Retain the observation and its execution record until delivery (C-10)."""
         seen = journal["observing"]
         record = self._record(order, seen["method"], seen["observation"])
-        journal["collected"] = {"observation": seen["observation"], "result": seen["result"], "record": record, "evidence": [] if order.get("live") else self._evidence(order, job),
+        journal["collected"] = {"observation": seen["observation"], "result": seen["result"], "record": record, "evidence": [] if order.get("live") else self._evidence(order["topic_id"], job),
                                 **({"terminated": seen["terminated"]} if seen.get("terminated") else {})}
         del journal["observing"]
         self._wrote(journal)
@@ -1097,6 +1093,9 @@ class Supervisor:
             raise Waiting("stalled")
         if refused := reply.get("refusal"):
             journal["refused"] = refused
+        else:
+            named = frozenset(evidence_name(ref["content_hash"], ref["media_type"]) for ref in refs)
+            collected["evidence"] = refs + self._evidence(grant["topic_id"], job, exclude=named)
         dispatch.update(recorded=True, current_end=reply.get("trial_stopped") is False and not refused)
         self._save(job, journal)
         return bool(refused)
