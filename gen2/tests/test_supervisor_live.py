@@ -246,7 +246,7 @@ class LiveStart(LiveWorld):
         self.assertTrue(journal["dispatch"]["recorded"])
         self.assertIn(diagnostics, journal["collected"]["evidence"])
         self.assertNotIn("payload_missing", json.dumps(journal))
-        self.assertEqual(self.audit("dispatch_result_unrecorded"), [])
+        self.assertEqual(supervisor.incidents(), [])
         (result,) = self.audit("dispatch_result")
         self.assertIn(diagnostics, result["evidence"]["artifacts"])
         self.assertEqual((result["charge_minor_units"], result["response"]["charge_state"]), (400, "worst_case"))
