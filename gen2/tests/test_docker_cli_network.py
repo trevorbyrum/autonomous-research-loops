@@ -15,6 +15,8 @@ from gen2.core.canonical import bytes_digest
 from gen2.supervisor import docker_cli as d
 from gen2.supervisor.isolation import LiveProfileRefused
 from gen2.supervisor.spool import Spool
+from gen2.tests import router_fixtures as rf
+from gen2.tests import test_supervisor_live as live
 from gen2.tests.test_docker_cli import CID, GENERATION, NET, DockerBoundaryFixture
 from gen2.tests.test_rejection import ROW, jl
 
@@ -437,18 +439,39 @@ class DockerNetworkBoundary(DockerBoundaryFixture, unittest.TestCase):
                 self.assertIsInstance(error, LiveProfileRefused)
                 self.assertEqual((self.job.dir / "docker-complete.json").read_text(), raw)
 
-    def test_cross_media_refs_are_refused_before_completion_is_published(self):
+    def test_stdout_echo_of_successful_judgment_survives_final_settlement(self):
+        world = live.RealRoute()
+        world.setUp()
+        self.addCleanup(world.tearDown)
+        supervisor = world.live_supervisor()
+        job = world.prepare(supervisor)
+        self.assertEqual(supervisor.advance(live.MAIN, valid_until=live.WALK_EXPIRY), "running")
         cli, egress, relay, record = self.real_world()
-        answer = b'{"judgment_version": "x"}'
+        cli.job = job
+        cli.plan["origin"] = job.read("docker-plan.json")["origin"]
+        job.write("relay.json", record)
+        answer = b'{"judgment_version":"judgment-review/1","outcome":"sufficient","summary":"ok"}'
         (self.root / "out" / GENERATION / "judgment.json").write_bytes(answer)
         (self.root / "evidence" / GENERATION / "access.jsonl").write_bytes(jl(ROW))
-        self.job.scratch.mkdir(exist_ok=True)
-        error, _, _, contained = self.real_run(cli, egress, relay, record,
-            batch=ScratchBatch(self.job.scratch), logs=(answer, b""), code=0)
-        self.assertIsInstance(error, LiveProfileRefused)
-        self.assertEqual(str(error), "collection_media_conflict")
-        contained.assert_called_once()
-        self.assertIsNone(self.job.read("docker-complete.json"))
+
+        with mock.patch.object(self, "job", job):
+            refs, _, _, contained = self.real_run(cli, egress, relay, record,
+                batch=ScratchBatch(job.scratch), logs=(answer, b""), code=0)
+        if isinstance(refs, BaseException):
+            raise refs
+        contained.assert_not_called()
+        self.assertEqual(job.read("docker-complete.json")["refs"], refs)
+        self.assertEqual(live.LiveStart.drive(world, supervisor), "committed")
+        self.assertEqual(world.journal()["settled"], "committed")
+        self.assertEqual(supervisor.incidents(), [])
+        (intent,) = world.audit("dispatch_authorized")
+        (result,) = world.audit("dispatch_result")
+        self.assertEqual((result["charge_minor_units"], result["response"]["charge_state"]), (intent["upper_minor_units"], "worst_case"))
+        digest = bytes_digest(answer)
+        self.assertEqual({ref["media_type"] for ref in result["evidence"]["artifacts"] if ref["content_hash"] == digest},
+                         {"application/json", "application/octet-stream"})
+        self.assertEqual(world.spool.read(digest, topic_id=rf.TOPIC), answer)
+        self.assertEqual(world.value("SELECT media_type FROM artifacts WHERE content_hash = ?", digest), "application/json")
 
     def test_a_failed_exit_never_opens_the_answer_file(self):
         cli, egress, relay, record = self.real_world()

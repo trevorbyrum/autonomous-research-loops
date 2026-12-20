@@ -782,9 +782,9 @@ class FailedEnd(LiveWorld):
         with unittest.mock.patch("gen2.supervisor.docker_cli.contain_job"):
             self.router.request_cancel({"invocation_id": MAIN, "requested_by": "operator", "reason": "stop"})
             for _ in range(200):
-                supervisor.advance(MAIN, valid_until=WALK_EXPIRY)
-                if job.read("journal.json").get("collected"):
+                if supervisor.advance(MAIN, valid_until=WALK_EXPIRY) == "cancelled":
                     break
+        self.assertEqual(job.read("journal.json")["settled"], "cancelled")
         collected = job.read("journal.json")["collected"]
         self.assertTrue(collected["terminated"])
         self.assertEqual([r["content_hash"] for r in collected["evidence"]], [canonical.bytes_digest(data)])

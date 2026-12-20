@@ -7,13 +7,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 from gen2.app.live import ScratchBatch
-from gen2.core.canonical import bytes_digest
+from gen2.core.canonical import bytes_digest, canonical_bytes
 from gen2.core.control import ControlUnavailable
 from gen2.core.evidence_media import evidence_name
 from gen2.supervisor import docker_cli
 from gen2.supervisor.isolation import LiveProfileRefused
+from gen2.store.api import open_store
+from gen2.supervisor.spool import Spool
 from gen2.supervisor.supervisor import MAX_EVIDENCE, MAX_EVIDENCE_BYTES
 from gen2.tests.supervisor_fixtures import succeed
+from gen2.tests.test_registry_dispositions import example_disposition
 from gen2.tests import router_fixtures as rf
 from gen2.tests import test_supervisor_live as live
 
@@ -83,7 +86,7 @@ class NamedHandoff(unittest.TestCase):
             (result,) = world.audit("dispatch_result")
             self.assertEqual((result["charge_minor_units"], result["trial_stopped"]), (400, False))
             self.assertEqual(world.journal().get("settled"), end)
-            expected = {"absent": "payload_missing", "duplicate-cross-media": "payload_invalid"}.get(case)
+            expected = "payload_missing" if case == "absent" else None
             if expected:
                 self.assertEqual(end, "failed")
                 refusal = result["evidence"]["refusal"]
@@ -146,6 +149,156 @@ class NamedHandoff(unittest.TestCase):
         (result,) = world.audit("dispatch_result")
         self.assertFalse(result["trial_stopped"])
         self.assertEqual(supervisor.incidents(), [])
+
+    def test_restart_cuts_and_post_save_spool_loss(self):
+        cuts = ("first_ref", "handoff_saved", "router_committed", "recorded_saved")
+        for cut, missing in [*product(cuts, (False, True)), ("handoff_saved", "spool"), ("handoff_saved", "scratch"), ("router_committed", "scratch")]:
+            with self.subTest(cut=cut, missing=missing):
+                world = live.LiveWorld()
+                world.setUp()
+                try:
+                    self.check_restart(world, cut, missing)
+                finally:
+                    world.doCleanups()
+                    world.tearDown()
+
+    def check_restart(self, world, cut, missing):
+        class Interrupted(BaseException):
+            pass
+
+        supervisor = world.live_supervisor()
+        job = world.prepare(supervisor)
+        batch = ScratchBatch(job.scratch)
+        first = batch.stage(DATA, JSON)
+        second = batch.stage(b"second named ref", BINARY)
+        world.finish_backend(job, refs=(first, second))
+        if missing is True:
+            (job.scratch / name(second)).unlink()
+        stage, save, record = world.spool.stage, supervisor._save, world.router.record_dispatch_result
+
+        def staged(topic, data, media, **kwargs):
+            ref = stage(topic, data, media, **kwargs)
+            if cut == "first_ref" and ref == first:
+                raise Interrupted
+            return ref
+
+        def saved(target, journal):
+            save(target, journal)
+            dispatch = journal.get("dispatch") or {}
+            if cut == "recorded_saved" and dispatch.get("recorded"):
+                raise Interrupted
+            if cut == "handoff_saved" and (journal.get("refused") or (journal.get("collected") or {}).get("evidence")):
+                raise Interrupted
+
+        def committed(request):
+            result = record(request)
+            if cut == "router_committed":
+                self.assertEqual(result["status"], "recorded")
+                raise Interrupted
+            return result
+
+        with patch.object(world.spool, "stage", staged), patch.object(supervisor, "_save", saved), patch.object(
+            world.control, "record_dispatch_result", committed
+        ), self.assertRaises(Interrupted):
+            live.LiveStart.drive(world, supervisor)
+
+        if missing in ("spool", "scratch"):
+            (world.spool.root / rf.TOPIC / second["content_hash"].removeprefix("sha256:")).unlink()
+        if missing == "scratch":
+            (job.scratch / name(second)).unlink()
+
+        prior = world.audit("dispatch_result")
+        world.store.close()
+        world.store = open_store(world.root / "store.sqlite3")
+        world.spool = Spool(world.spool.root)
+        world.control.router = world.router = world.make_router()
+        reopened = world.live_supervisor()
+        reopened.recover()
+        refused = missing is True or (cut == "handoff_saved" and missing == "scratch")
+        result = self.check_settled(world, reopened, "failed" if refused else "committed")
+        if prior:
+            self.assertEqual([result], prior)
+        if refused:
+            self.assertEqual(result["response"]["refusal"]["reason"], "payload_missing")
+            self.assertEqual(result["evidence"]["artifacts"], [world.journal()["collected"]["record"]])
+        else:
+            self.assertEqual(result["evidence"]["artifacts"], [first, second, world.journal()["collected"]["record"]])
+
+    def check_settled(self, world, supervisor, state):
+        self.assertEqual(live.LiveStart.drive(world, supervisor), state)
+        self.assertEqual(world.journal()["settled"], state)
+        self.assertEqual(world.value("SELECT state FROM invocations WHERE invocation_id = ?", live.MAIN), state)
+        self.assertEqual(supervisor.incidents(), [])
+        (intent,) = world.audit("dispatch_authorized")
+        (result,) = world.audit("dispatch_result")
+        self.assertEqual((result["charge_minor_units"], result["response"]["charge_state"]), (intent["upper_minor_units"], "worst_case"))
+        return result
+
+    def test_optional_quota_cannot_block_dispatch_or_an_outcome_citation(self):
+        world = live.LiveWorld()
+        world.setUp()
+        try:
+            world.spool.quota_bytes = 100_000
+            supervisor = world.live_supervisor()
+            job = world.prepare(supervisor, steps=[{"op": "exit", "code": 0}])
+            batch = ScratchBatch(job.scratch)
+            named = batch.stage(b"named ref", BINARY)
+            cited = batch.stage(b'{"judgment_version": "judgment-challenge/1"}', JSON)
+            outcome = {**rf.empty_outcome(live.MAIN), "registry_dispositions": [example_disposition(cited, 0)]}
+            (job.scratch / "outcome.json").write_bytes(canonical_bytes(outcome))
+            large = next(data for serial in count()
+                         if bytes_digest(data := str(serial).encode().ljust(300_000, b"x")) < cited["content_hash"])
+            self.add_earlier_file(job.scratch, cited, large)
+            lower = bytes_digest(large)
+            earlier = (data for serial in count()
+                       if lower < bytes_digest(data := f"padding {serial}".encode()) < cited["content_hash"])
+            for _ in range(MAX_EVIDENCE):
+                self.add_earlier_file(job.scratch, cited, next(earlier))
+            world.finish_backend(job, refs=[named])
+            result = self.check_settled(world, supervisor, "committed")
+            self.assertIn(named, result["evidence"]["artifacts"])
+            self.assertEqual(world.value("SELECT count(*) FROM registry_dispositions"), 1)
+        finally:
+            world.doCleanups()
+            world.tearDown()
+
+    def test_router_spool_read_error_settles_as_a_typed_refusal(self):
+        world = live.LiveWorld()
+        world.setUp()
+        try:
+            supervisor = world.live_supervisor()
+            job = world.prepare(supervisor)
+            ref = ScratchBatch(job.scratch).stage(DATA, JSON)
+            world.finish_backend(job, refs=[ref])
+            read = world.spool.read
+
+            def unreadable(content_hash, *, topic_id):
+                if content_hash == ref["content_hash"]:
+                    raise PermissionError("named object cannot be read")
+                return read(content_hash, topic_id=topic_id)
+
+            with patch.object(world.spool, "read", unreadable):
+                result = self.check_settled(world, supervisor, "failed")
+            self.assertEqual(result["response"]["refusal"]["reason"], "payload_invalid")
+            self.assertEqual(result["evidence"]["artifacts"], [world.journal()["collected"]["record"]])
+        finally:
+            world.doCleanups()
+            world.tearDown()
+
+    def test_empty_stdout_and_empty_json_both_verify(self):
+        world = live.LiveWorld()
+        world.setUp()
+        try:
+            supervisor = world.live_supervisor()
+            job = world.prepare(supervisor)
+            batch = ScratchBatch(job.scratch)
+            refs = [batch.stage(b"", media) for media in (BINARY, JSON)]
+            world.finish_backend(job, refs=refs)
+            result = self.check_settled(world, supervisor, "committed")
+            self.assertEqual(result["evidence"]["artifacts"], [*refs, world.journal()["collected"]["record"]])
+        finally:
+            world.doCleanups()
+            world.tearDown()
 
     def publish_refs(self, world, job, kind, case):
         batch = ScratchBatch(job.scratch)

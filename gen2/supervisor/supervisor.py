@@ -505,6 +505,11 @@ class Supervisor:
     def _settle(self, job: jobs.Job, journal: dict, state: str) -> str:
         journal["settled"] = state
         self._save(job, journal)
+        if (collected := journal.get("collected")) and (collected.get("terminated") or not journal.get("dispatch")):
+            with contextlib.suppress(OSError, SpoolFull):
+                refs = collected.get("evidence", [])
+                collected["evidence"] = refs + [ref for ref in self._evidence(journal["grant"]["topic_id"], job) if ref not in refs]
+                self._save(job, journal)
         self._children.pop(job.handle, None)
         self._pinned.pop(job.handle, None)
         return state
@@ -754,11 +759,8 @@ class Supervisor:
         return {"status": "present", "ref": self.spool.stage(order["topic_id"], data, "application/json"), "detail": None,
                 "original": canonical.bytes_digest(raw["data"])}
 
-    def _evidence(self, topic_id: str, job: jobs.Job, *, exclude: frozenset[str] = frozenset()) -> list[dict]:
-        try:
-            names = sorted(entry.name for entry in job.scratch.iterdir() if entry.name not in exclude and EVIDENCE.match(entry.name))[:MAX_EVIDENCE]
-        except OSError:
-            return []
+    def _evidence(self, topic_id: str, job: jobs.Job) -> list[dict]:
+        names = sorted(entry.name for entry in job.scratch.iterdir() if EVIDENCE.match(entry.name))[:MAX_EVIDENCE]
         refs, total = [], 0
         for name in names:
             digest, extension = EVIDENCE.match(name).groups()
@@ -773,9 +775,9 @@ class Supervisor:
                 refs.append(found["ref"])
         return refs
 
-    def _handoff(self, topic: str, scratch: Path, refs: list[dict]) -> dict | None:
+    def _handoff(self, topic: str, scratch: Path, refs: list[dict], *, dispatch: bool = False) -> dict | None:
         try:
-            for ref in refs:
+            for ref in sorted(refs, key=lambda r: r["media_type"] == "application/octet-stream"):
                 digest, size, media = (ref[key] for key in ("content_hash", "size_bytes", "media_type"))
                 if len(refs) > 31 or set(ref) != {"content_hash", "size_bytes", "media_type"} or not DIGEST.fullmatch(digest) or type(size) is not int:
                     break
@@ -785,27 +787,24 @@ class Supervisor:
                 data = found["data"] or b""
                 if found["status"] == "refused" or (canonical.bytes_digest(data), len(data)) != (digest, size):
                     break
-                self.spool.stage(topic, data, media)
+                self.spool.stage(topic, data, media, dispatch=dispatch)
             else:
                 return None
         except (KeyError, OSError, TypeError, ValueError, SpoolConflict, SpoolFull):
             pass
         return _refusal("payload_invalid", "backend evidence could not be staged as named")
 
-    def _named(self, order: dict, collected: dict) -> list[dict]:
-        staged = {ref["content_hash"]: ref for ref in collected.get("evidence", [])}
-        data = self.spool.read(collected["result"]["content_hash"], topic_id=order["topic_id"]) if staged else None
-        if data is None:
-            return []
+    def _named(self, job: jobs.Job, order: dict, collected: dict) -> list[dict]:
         try:
-            document = canonical.parse_json_strict(data)
-        except ValueError:
+            document = canonical.parse_json_strict(self.spool.read(collected["result"]["content_hash"], topic_id=order["topic_id"]))
+        except (TypeError, ValueError):
             return []
         found, pending = {}, [document]
         while pending:
             node = pending.pop()
-            if isinstance(node, dict) and isinstance(node.get("content_hash"), str) and node["content_hash"] in staged and node == staged[node["content_hash"]]:
-                found[node["content_hash"]] = node
+            if isinstance(node, dict) and node.keys() == {"content_hash", "size_bytes", "media_type"} and isinstance(digest := node["content_hash"], str):
+                if node in collected.get("evidence", []) or self._handoff(order["topic_id"], job.scratch, [node]) is None:
+                    found[digest] = node
             pending.extend(node.values() if isinstance(node, dict) else node if isinstance(node, list) else ())
         return [found[h] for h in sorted(found)]
 
@@ -838,7 +837,7 @@ class Supervisor:
         """Retain the observation and its execution record until delivery (C-10)."""
         seen = journal["observing"]
         record = self._record(order, seen["method"], seen["observation"])
-        journal["collected"] = {"observation": seen["observation"], "result": seen["result"], "record": record, "evidence": [] if order.get("live") else self._evidence(order["topic_id"], job),
+        journal["collected"] = {"observation": seen["observation"], "result": seen["result"], "record": record, "evidence": [],
                                 **({"terminated": seen["terminated"]} if seen.get("terminated") else {})}
         del journal["observing"]
         self._wrote(journal)
@@ -1079,12 +1078,17 @@ class Supervisor:
         if not complete:
             self._backend_wait(job, journal, terminal=terminal)
         refs = complete.get("refs", [])
-        if not journal.get("refused") and collected.get("evidence", []) != refs:
-            if refusal := self._handoff(grant["topic_id"], job.scratch, refs):
-                journal["refused"] = refusal
+        if not journal.get("refused"):
+            topic = grant["topic_id"]
+            if collected.get("evidence", []) == refs:
+                for ref in refs:
+                    self._handoff(topic, job.scratch, [ref], dispatch=True)  # Router verifies all roles, even if scratch is gone.
             else:
-                collected["evidence"] = refs
-            self._save(job, journal)
+                if refusal := self._handoff(topic, job.scratch, refs, dispatch=True):
+                    journal["refused"] = refusal
+                else:
+                    collected["evidence"] = refs
+                self._save(job, journal)
         reply = self._call(job, journal, "record_dispatch_result", {
             "capability_id": grant["capability_id"], "invocation_id": grant["invocation_id"], "run_id": dispatch["run_id"], "attempt": dispatch["attempt"],
             "admission_ref": dispatch["admission_ref"], "evidence_ref": collected["record"]["content_hash"]})
@@ -1093,9 +1097,6 @@ class Supervisor:
             raise Waiting("stalled")
         if refused := reply.get("refusal"):
             journal["refused"] = refused
-        else:
-            named = frozenset(evidence_name(ref["content_hash"], ref["media_type"]) for ref in refs)
-            collected["evidence"] = refs + self._evidence(grant["topic_id"], job, exclude=named)
         dispatch.update(recorded=True, current_end=reply.get("trial_stopped") is False and not refused)
         self._save(job, journal)
         return bool(refused)
@@ -1231,7 +1232,7 @@ class Supervisor:
             return self._refuse_handoff(job, order, journal, grant, collected["observation"])
         envelope = journal.get("envelope")
         if envelope is None:
-            envelope = self._envelope(order, grant, collected, status["state_revision"])
+            envelope = self._envelope(job, order, grant, collected, status["state_revision"])
             journal["envelope"] = envelope
             self._save(job, journal)
         self._settle_delegates(order)
@@ -1242,21 +1243,21 @@ class Supervisor:
         if response["reason"] in ("state_revision_stale", "topic_paused"):
             if self._spend(job, journal, "commit"):
                 if response["current_state_revision"] is not None:
-                    journal["envelope"] = self._envelope(order, grant, collected, response["current_state_revision"])
+                    journal["envelope"] = self._envelope(job, order, grant, collected, response["current_state_revision"])
                     self._save(job, journal)
                 raise Waiting("result_ready")
             self._exhausted(job, journal, "commit", {"reason": response["reason"], "detail": response.get("detail")}, collected["result"])
         observation = {**collected["observation"], "findings": ["result_rejected"]}  # the result stays in the spool, uncommitted (C-10)
         return self._end(job, order, journal, grant, "failed", observation, "exit_observed")
 
-    def _envelope(self, order: dict, grant: dict, collected: dict, state_revision: int) -> dict:
+    def _envelope(self, job: jobs.Job, order: dict, grant: dict, collected: dict, state_revision: int) -> dict:
         result, record = collected["result"], collected["record"]
         return {"envelope_version": "commit-outcome/1", "operation_id": "op_f" + hashlib.sha256(order["invocation_id"].encode()).hexdigest()[:40],
                 "operation_kind": "final_outcome", "invocation_id": grant["invocation_id"], "capability_id": grant["capability_id"],
                 "topic_id": grant["topic_id"], "admission": grant["admission"], "config_bundle_hash": grant["config_bundle_hash"],
                 "lease": {"lease_id": grant["lease"]["lease_id"], "generation": grant["lease"]["generation"]}, "expected_state_revision": state_revision,
                 "payload_digest": result["content_hash"], "payload_size_bytes": result["size_bytes"],
-                "result_refs": [record, *self._named(order, collected)], "submitted_at": self._now()}
+                "result_refs": [record, *self._named(job, order, collected)], "submitted_at": self._now()}
 
     # -- outcome_unknown -----------------------------------------------------------
     def _enter_unknown(self, job, order, journal, grant, status, cause: str) -> str:
