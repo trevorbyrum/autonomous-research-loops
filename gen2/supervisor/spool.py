@@ -221,12 +221,14 @@ class Spool:
         finally:
             os.close(dir_fd)
 
-    def collect(self, topic_id: str, scratch: str | Path, name: str, media_type: str) -> dict:
+    def collect(self, topic_id: str, scratch: str | Path, name: str, media_type: str, *, allow_empty: bool = False) -> dict:
         """Stage the file `name` of a job's scratch directory, as found.
         Returns {"status": present | absent | empty | refused, "ref", "detail"}
-        (read_scratch); only present bytes are staged."""
+        (read_scratch); an empty file has a ref only when explicitly allowed."""
         found = read_scratch(scratch, name, self.max_artifact_bytes)
-        ref = self.stage(topic_id, found["data"], media_type) if found["status"] == "present" else None
+        ref = None
+        if found["status"] == "present" or (allow_empty and found["status"] == "empty"):
+            ref = self.stage(topic_id, found["data"] or b"", media_type)
         return {"status": found["status"], "ref": ref, "detail": found["detail"]}
 
     # -- the read side (StagedBytes) -----------------------------------------

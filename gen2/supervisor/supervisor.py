@@ -773,10 +773,11 @@ class Supervisor:
         for name in names:
             digest, extension = EVIDENCE.match(name).groups()
             try:
-                found = self.spool.collect(order["topic_id"], job.scratch, name, EVIDENCE_MEDIA[extension])
+                # Runner streams may be empty. Reserve that digest for their shared media type.
+                found = self.spool.collect(order["topic_id"], job.scratch, name, EVIDENCE_MEDIA[extension], allow_empty=extension == ".bin")
             except SpoolConflict:
                 continue
-            if found["status"] == "present" and found["ref"]["content_hash"] == "sha256:" + digest:
+            if found["ref"] is not None and found["ref"]["content_hash"] == "sha256:" + digest:
                 total += found["ref"]["size_bytes"]
                 if total > MAX_EVIDENCE_BYTES:
                     break

@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from itertools import product
 from pathlib import Path
 
+from gen2.app.live import ScratchBatch
 from gen2.core import canonical
 from gen2.core.control import ControlUnavailable
 from gen2.core.evidence_media import evidence_name
@@ -109,9 +110,9 @@ class LiveWorld(SupervisedTestCase):
         supervisor.prepare(order, live=True)
         return supervisor.job(inv)
 
-    def finish_backend(self, job):
+    def finish_backend(self, job, *, refs=()):
         """What DockerCLI.run leaves when its end is confirmed: the complete file for this plan's origin (the backend itself is not run)."""
-        job.write("docker-complete.json", {"origin": job.read("docker-plan.json")["origin"], "refs": [], "disposition": {"disposition": "unknown", "reason": "test"}})
+        job.write("docker-complete.json", {"origin": job.read("docker-plan.json")["origin"], "refs": list(refs), "disposition": {"disposition": "unknown", "reason": "test"}})
 
     def audit(self, kind):
         return [json.loads(row[0]) for row in self.rows("SELECT detail FROM audit_events WHERE kind = ? ORDER BY at, audit_event_id", kind)]
@@ -229,6 +230,33 @@ class LiveStart(LiveWorld):
         (result,) = self.audit("dispatch_result")
         self.assertEqual((result["charge_minor_units"], result["response"]["charge_state"]), (400, "worst_case"))   # an unknown cost charges U (whether the trial then stops is the Router's rule: DEBT-052 amendment)
         self.assertEqual(result["admission_ref"], job.read("journal.json")["dispatch"]["admission_ref"])
+
+    def assert_end_with_empty_diagnostics(self, steps, events, state):
+        supervisor = self.live_supervisor()
+        job = self.prepare(supervisor, steps=steps)
+        batch = ScratchBatch(job.scratch)
+        stdout = batch.stage(events, "application/octet-stream", "events")
+        diagnostics = batch.stage(b"", "application/octet-stream", "diagnostics")
+        self.finish_backend(job, refs=(stdout, diagnostics))
+
+        self.assertEqual(self.drive(supervisor), state)
+        journal = job.read("journal.json")
+        self.assertEqual(journal["settled"], state)
+        self.assertEqual(self.value("SELECT state FROM invocations WHERE invocation_id = ?", MAIN), state)
+        self.assertTrue(journal["dispatch"]["recorded"])
+        self.assertIn(diagnostics, journal["collected"]["evidence"])
+        self.assertNotIn("payload_missing", json.dumps(journal))
+        self.assertEqual(self.audit("dispatch_result_unrecorded"), [])
+        (result,) = self.audit("dispatch_result")
+        self.assertIn(diagnostics, result["evidence"]["artifacts"])
+        self.assertEqual((result["charge_minor_units"], result["response"]["charge_state"]), (400, "worst_case"))
+        self.assertEqual(self.spool.read(diagnostics["content_hash"], topic_id=rf.TOPIC), b"")
+
+    def test_failed_end_with_empty_diagnostics_records_and_settles_failed(self):
+        self.assert_end_with_empty_diagnostics([{"op": "exit", "code": 2}], b"runner events", "failed")
+
+    def test_successful_end_with_empty_stdout_and_stderr_records_and_commits(self):
+        self.assert_end_with_empty_diagnostics(succeed(), b"", "committed")
 
     def drive(self, supervisor):
         for _ in range(200):
