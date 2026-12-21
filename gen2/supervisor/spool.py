@@ -189,9 +189,7 @@ class Spool:
         return total
 
     def stage(self, topic_id: str, data: bytes, media_type: str) -> dict:
-        """Stage bytes for a topic; returns their artifact reference. Staging
-        the same bytes again is idempotent; the same bytes under another
-        media type are a conflict."""
+        """Stage bytes once; the same bytes under another media type are a conflict."""
         if not isinstance(media_type, str) or not MEDIA.match(media_type):
             raise ValueError(f"{media_type!r} is not a media type")
         data = bytes(data)

@@ -160,23 +160,22 @@ class Dispatch:
         require(isinstance(doc, dict) and isinstance(doc.get("origin"), dict), "dispatch_origin_invalid")
         return req, inv, doc
 
-    def _artifacts(self, inv: dict, doc: dict, required: str) -> list[dict]:
-        refs = doc.get("artifacts")
+    def _artifacts(self, inv: dict, refs, required: str) -> None:
         require(isinstance(refs, list) and 0 < len(refs) <= 32, "dispatch_origin_invalid")
         for ref in refs:
             boundary.require_schema(self._core._schemas, ref, "common.schema.json#/$defs/artifact_ref", "dispatch_origin_invalid")
             boundary.staged(self._core._spool, ref["content_hash"], ref["size_bytes"], topic_id=inv["topic_id"], media_type=ref["media_type"])
         require(required in {r["content_hash"] for r in refs}, "dispatch_origin_invalid")
-        return refs
 
     def _register(self, inv: dict, refs: list[dict], now: str) -> None:
+        pending = {}
         for ref in refs:
-            stored = self._core._one("artifacts", {"content_hash": ref["content_hash"]})
-            if stored is None:
-                self._core._store.insert("artifacts", {**ref, "topic_id": inv["topic_id"], "staged_by_invocation_id": inv["invocation_id"], "staged_at": now})
-            else:
-                require(all(stored[k] == ref[k] for k in ("size_bytes", "media_type")), "dispatch_origin_invalid")
-            self._core._authorize_artifact(ref["content_hash"], inv, now)
+            stored = self._core._one("artifacts", {"content_hash": ref["content_hash"]}) or pending.setdefault(ref["content_hash"], ref)
+            require(all(stored[k] == ref[k] for k in ("size_bytes", "media_type")), "dispatch_origin_invalid")
+        for ref in pending.values():
+            self._core._store.insert("artifacts", {**ref, "topic_id": inv["topic_id"], "staged_by_invocation_id": inv["invocation_id"], "staged_at": now})
+        for digest in dict.fromkeys(ref["content_hash"] for ref in refs):
+            self._core._authorize_artifact(digest, inv, now)
 
     def _predicate(self, doc: dict, now: str, own: str | None = None) -> None:
         require(not self._unremediated(doc["origin"]), "provider_rejection_stopped")
@@ -201,7 +200,8 @@ class Dispatch:
             origin, policy = doc["origin"], doc["policy"]
             self._route(origin)
             require(all(isinstance(origin.get(k), str) and origin[k] for k in RUNTIME_PINS), "dispatch_origin_invalid")
-            refs = self._artifacts(inv, doc, origin["manifest_ref"])
+            refs = doc.get("artifacts")
+            self._artifacts(inv, refs, origin["manifest_ref"])
             def write(now):
                 now_ns = instant(now)
                 if reason := walk_permission(expiry, now_ns):
@@ -294,24 +294,43 @@ class Dispatch:
             actual = doc.get("actual_minor_units")
             if actual is not None:
                 boundary.require_schema(self._core._schemas, actual, "live-vocabulary.schema.json#/$defs/count", "dispatch_origin_invalid")
-            refs = self._artifacts(inv, doc, req["evidence_ref"])
-            rejection = self._rejection(inv, doc)
+            source = canonical.logical_hash(doc)
+            def previous():
+                return next((r["detail"] for r in self._facts("dispatch_result") if r["invocation_id"] == inv["invocation_id"]), None)
+            def refuse(exc, reason=None):
+                reason = reason or getattr(exc, "reason", "payload_invalid")
+                doc.update(artifacts=record, refusal={"status": "refused", "reason": reason, "detail": str(exc)[:500]})
+            if previous() is None:
+                refs = doc.get("artifacts")
+                require(isinstance(refs, list), "dispatch_origin_invalid")
+                record = [r for r in refs if isinstance(r, dict) and r.get("content_hash") == req["evidence_ref"]][-1:]
+                self._artifacts(inv, record, req["evidence_ref"])
+                try:
+                    self._artifacts(inv, refs, req["evidence_ref"])
+                except (Refusal, OSError, ValueError) as exc:
+                    refuse(exc)
+                rejection = self._rejection(inv, doc)
             def write(now):
                 current = self._core._capability(req["capability_id"], req["invocation_id"])
                 intent = self._intent(inv["invocation_id"])
                 require(intent is not None and intent["audit_event_id"] == req["admission_ref"], "dispatch_origin_invalid")
                 original = intent["detail"]
                 require((req["run_id"], req["attempt"], doc["origin"]) == (original["run_id"], original["attempt"], original["origin"]), "dispatch_origin_invalid")
-                prior = next((r for r in self._facts("dispatch_result") if r["invocation_id"] == inv["invocation_id"]), None)
-                if prior is not None:
-                    require(prior["detail"]["evidence"] == doc, "dispatch_result_conflict")
-                    return {"status": "replayed", **prior["detail"]["response"]}
+                if prior := previous():
+                    require(prior.get("source") == source or prior["evidence"] == doc, "dispatch_result_conflict")
+                    return {"status": "replayed", **prior["response"]}
+                try:
+                    self._register(current, doc["artifacts"], now)
+                except Refusal as exc:
+                    refuse(exc, "payload_invalid")
+                    self._register(current, record, now)
                 known_end = self._current_result(current, original, now) and doc["confirmed_end"]
                 known_cost = known_end and actual is not None
                 charge = actual if known_cost else original["upper_minor_units"]
                 stopped = not known_end or charge > original["upper_minor_units"]
                 response = {"charge_state": "actual" if known_cost else "worst_case", "trial_stopped": stopped}
-                self._register(current, refs, now)
+                if "refusal" in doc:
+                    response["refusal"] = doc["refusal"]
                 if rejection is not None:
                     observation, evidence = rejection
                     require(instant(observation["observed_at"]) <= instant(now), "dispatch_origin_invalid")
@@ -319,7 +338,7 @@ class Dispatch:
                     projection = self._core._capabilities._probe_in_transaction(observation, now)
                     response.update(fact_id=projection["fact"]["fact_id"],
                                     hold_id=projection["hold"]["hold_id"] if projection["hold"] else None)
-                self._core._audit("dispatch_result", now, {"admission_ref": req["admission_ref"], "evidence": doc,
+                self._core._audit("dispatch_result", now, {"admission_ref": req["admission_ref"], "evidence": doc, "source": source,
                     "charge_minor_units": charge, "trial_stopped": stopped, "response": response},
                     topic_id=inv["topic_id"], invocation_id=inv["invocation_id"])
                 return {"status": "recorded", **response}
