@@ -20,6 +20,7 @@ from gen2.tests.supervisor_fixtures import succeed
 from gen2.tests.test_registry_dispositions import example_disposition
 from gen2.tests import router_fixtures as rf
 from gen2.tests import test_supervisor_live as live
+from gen2.tests import test_supervisor_recorder as recording
 
 BINARY, JSON, NDJSON = "application/octet-stream", "application/json", "application/x-ndjson"
 MEDIA = {
@@ -293,6 +294,40 @@ class NamedHandoff(unittest.TestCase):
                 finally:
                     world.doCleanups()
                     world.tearDown()
+
+    def test_full_spool_before_the_charge_leaves_the_recorder_its_attempts(self):
+        for fails in (False, True):
+            with self.subTest(recorder_fails=fails):
+                world, calls = live.LiveWorld(), []
+                world.setUp()
+                self.addCleanup(world.tearDown)
+                self.addCleanup(world.doCleanups)  # runs before tearDown
+
+                def recorder(control, order, grant, scratch):
+                    calls.append(order["invocation_id"])
+                    if fails:
+                        raise RuntimeError("recorder lost its reply")
+                supervisor = world.live_supervisor(recorders={recording.KEY: recorder})
+                supervisor.prepare(recording.Recording.order_for(world), live=True)
+                job = supervisor.job(live.MAIN)
+                world.finish_backend(job, refs=[ScratchBatch(job.scratch).stage(DATA, JSON)])
+                quota, stage = world.spool.quota_bytes, world.spool.stage
+
+                def full(topic, data, media):
+                    if data == DATA:
+                        world.spool.quota_bytes = world.spool.usage()
+                    return stage(topic, data, media)
+                with patch.object(world.spool, "stage", full):
+                    self.assertEqual(live.LiveStart.drive(world, supervisor), "stalled")
+                self.assertEqual(([i["kind"] for i in supervisor.incidents()], calls), (["durable_write_failed"], []))
+                world.spool.quota_bytes = quota
+                supervisor.recover()
+                self.assertEqual(live.LiveStart.drive(world, supervisor), "failed" if fails else "committed")
+                self.assertEqual(calls, [live.MAIN] * (supervisor.policy.write_attempts if fails else 1))
+                if fails:
+                    self.assertEqual(world.journal()["exhausted"]["kind"], "retry_exhausted")
+                else:
+                    self.check_settled(world, supervisor, "committed")  # one charge, no open incident
 
     def test_optional_quota_cannot_block_dispatch_or_an_outcome_citation(self):
         world = live.LiveWorld()

@@ -1101,6 +1101,7 @@ class Supervisor:
         if refused := reply.get("refusal"):
             journal["refused"] = refused
         dispatch.update(recorded=True, current_end=reply.get("trial_stopped") is False and not refused)
+        self._wrote(journal)
         self._save(job, journal)
         return bool(refused)
 
