@@ -1,5 +1,6 @@
 """Live dispatch settles the backend evidence matrix through the Router."""
 
+import errno
 import os
 import unittest
 from itertools import count, product
@@ -176,8 +177,8 @@ class NamedHandoff(unittest.TestCase):
             (job.scratch / name(second)).unlink()
         stage, save, record = world.spool.stage, supervisor._save, world.router.record_dispatch_result
 
-        def staged(topic, data, media, **kwargs):
-            ref = stage(topic, data, media, **kwargs)
+        def staged(topic, data, media):
+            ref = stage(topic, data, media)
             if cut == "first_ref" and ref == first:
                 raise Interrupted
             return ref
@@ -261,6 +262,37 @@ class NamedHandoff(unittest.TestCase):
         finally:
             world.doCleanups()
             world.tearDown()
+
+    def test_full_spool_before_the_charge_is_not_charged_to_the_file(self):
+        for fault in ("quota", "enospc"):
+            with self.subTest(fault=fault):
+                world = live.LiveWorld()
+                world.setUp()
+                try:
+                    supervisor = world.live_supervisor()
+                    job = world.prepare(supervisor)
+                    ref = ScratchBatch(job.scratch).stage(DATA, JSON)
+                    world.finish_backend(job, refs=[ref])
+                    quota, stage = world.spool.quota_bytes, world.spool.stage
+
+                    def full(topic, data, media):
+                        if data == DATA:
+                            if fault == "enospc":
+                                raise OSError(errno.ENOSPC, "no space left on device")
+                            world.spool.quota_bytes = world.spool.usage()
+                        return stage(topic, data, media)
+
+                    with patch.object(world.spool, "stage", full):
+                        self.assertEqual(live.LiveStart.drive(world, supervisor), "stalled")
+                    self.assertEqual([i["kind"] for i in supervisor.incidents()], ["durable_write_failed"])
+                    self.assertEqual(world.audit("dispatch_result"), [])
+                    world.spool.quota_bytes = quota
+                    supervisor.recover()
+                    result = self.check_settled(world, supervisor, "committed")
+                    self.assertEqual(result["evidence"]["artifacts"], [ref, world.journal()["collected"]["record"]])
+                finally:
+                    world.doCleanups()
+                    world.tearDown()
 
     def test_optional_quota_cannot_block_dispatch_or_an_outcome_citation(self):
         world = live.LiveWorld()

@@ -781,7 +781,10 @@ class Supervisor:
                 digest, size, media = (ref[key] for key in ("content_hash", "size_bytes", "media_type"))
                 if len(refs) > 31 or set(ref) != {"content_hash", "size_bytes", "media_type"} or not DIGEST.fullmatch(digest) or type(size) is not int:
                     break
-                found = read_scratch(scratch, evidence_name(digest, media), self.spool.max_artifact_bytes)
+                try:
+                    found = read_scratch(scratch, evidence_name(digest, media), self.spool.max_artifact_bytes)
+                except OSError:
+                    break
                 if found["status"] == "absent":
                     return _refusal("payload_missing", digest)
                 data = found["data"] or b""
@@ -790,7 +793,7 @@ class Supervisor:
                 self.spool.stage(topic, data, media)
             else:
                 return None
-        except (KeyError, OSError, TypeError, ValueError, SpoolConflict, SpoolFull):
+        except (KeyError, TypeError, ValueError, SpoolConflict):  # a failed stage is a write failure (C-10)
             pass
         return _refusal("payload_invalid", "backend evidence could not be staged as named")
 
