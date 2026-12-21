@@ -15,7 +15,6 @@ from gen2.core.canonical import bytes_digest
 from gen2.supervisor import docker_cli as d
 from gen2.supervisor.isolation import LiveProfileRefused
 from gen2.supervisor.spool import Spool
-from gen2.tests import router_fixtures as rf
 from gen2.tests import test_supervisor_live as live
 from gen2.tests.test_docker_cli import CID, GENERATION, NET, DockerBoundaryFixture
 from gen2.tests.test_rejection import ROW, jl
@@ -439,7 +438,9 @@ class DockerNetworkBoundary(DockerBoundaryFixture, unittest.TestCase):
                 self.assertIsInstance(error, LiveProfileRefused)
                 self.assertEqual((self.job.dir / "docker-complete.json").read_text(), raw)
 
-    def test_stdout_echo_of_successful_judgment_survives_final_settlement(self):
+    def test_stdout_echo_of_the_judgment_is_a_typed_refusal(self):
+        # One media type per digest. Only this fake CLI can echo: the real runner is `codex exec --json`,
+        # whose stdout is an event stream and cannot equal the judgment file.
         world = live.RealRoute()
         world.setUp()
         self.addCleanup(world.tearDown)
@@ -461,17 +462,14 @@ class DockerNetworkBoundary(DockerBoundaryFixture, unittest.TestCase):
             raise refs
         contained.assert_not_called()
         self.assertEqual(job.read("docker-complete.json")["refs"], refs)
-        self.assertEqual(live.LiveStart.drive(world, supervisor), "committed")
-        self.assertEqual(world.journal()["settled"], "committed")
+        self.assertEqual(live.LiveStart.drive(world, supervisor), "failed")
+        self.assertEqual(world.journal()["settled"], "failed")
         self.assertEqual(supervisor.incidents(), [])
         (intent,) = world.audit("dispatch_authorized")
         (result,) = world.audit("dispatch_result")
         self.assertEqual((result["charge_minor_units"], result["response"]["charge_state"]), (intent["upper_minor_units"], "worst_case"))
-        digest = bytes_digest(answer)
-        self.assertEqual({ref["media_type"] for ref in result["evidence"]["artifacts"] if ref["content_hash"] == digest},
-                         {"application/json", "application/octet-stream"})
-        self.assertEqual(world.spool.read(digest, topic_id=rf.TOPIC), answer)
-        self.assertEqual(world.value("SELECT media_type FROM artifacts WHERE content_hash = ?", digest), "application/json")
+        self.assertEqual(result["response"]["refusal"]["reason"], "payload_invalid")
+        self.assertEqual(result["evidence"]["artifacts"], [world.journal()["collected"]["record"]])
 
     def test_a_failed_exit_never_opens_the_answer_file(self):
         cli, egress, relay, record = self.real_world()

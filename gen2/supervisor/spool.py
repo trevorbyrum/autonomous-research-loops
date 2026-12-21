@@ -188,8 +188,8 @@ class Spool:
         self._used = total
         return total
 
-    def stage(self, topic_id: str, data: bytes, media_type: str, *, dispatch: bool = False) -> dict:
-        """Stage bytes once. Authenticated dispatch can bind other roles over the same object."""
+    def stage(self, topic_id: str, data: bytes, media_type: str) -> dict:
+        """Stage bytes once; the same bytes under another media type are a conflict."""
         if not isinstance(media_type, str) or not MEDIA.match(media_type):
             raise ValueError(f"{media_type!r} is not a media type")
         data = bytes(data)
@@ -201,7 +201,7 @@ class Spool:
         dir_fd = self._topic_fd(topic_id, create=True)
         try:
             recorded = self._meta(dir_fd, name)
-            if recorded is not None and recorded["media_type"] != media_type and not dispatch:
+            if recorded is not None and recorded["media_type"] != media_type:
                 raise SpoolConflict(f"{content_hash} is staged for {topic_id} as {recorded['media_type']}, not {media_type}")
             if recorded is not None and self._exists(dir_fd, name):
                 found = read_scratch(dir_fd, name, len(data))

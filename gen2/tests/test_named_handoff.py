@@ -86,7 +86,7 @@ class NamedHandoff(unittest.TestCase):
             (result,) = world.audit("dispatch_result")
             self.assertEqual((result["charge_minor_units"], result["trial_stopped"]), (400, False))
             self.assertEqual(world.journal().get("settled"), end)
-            expected = "payload_missing" if case == "absent" else None
+            expected = {"absent": "payload_missing", "duplicate-cross-media": "payload_invalid"}.get(case)
             if expected:
                 self.assertEqual(end, "failed")
                 refusal = result["evidence"]["refusal"]
@@ -234,6 +234,34 @@ class NamedHandoff(unittest.TestCase):
         self.assertEqual((result["charge_minor_units"], result["response"]["charge_state"]), (intent["upper_minor_units"], "worst_case"))
         return result
 
+    def test_full_spool_after_the_charge_is_an_incident_until_space_is_freed(self):
+        world = live.LiveWorld()
+        world.setUp()
+        try:
+            supervisor = world.live_supervisor()
+            job = world.prepare(supervisor)
+            ref = ScratchBatch(job.scratch).stage(DATA, JSON)
+            world.finish_backend(job, refs=[ref])
+            (job.scratch / name(ref)).unlink()  # A refused end stages one more record after the charge.
+            quota, record = world.spool.quota_bytes, world.router.record_dispatch_result
+
+            def fill(request):
+                reply = record(request)
+                world.spool.quota_bytes = world.spool.usage()
+                return reply
+
+            with patch.object(world.control, "record_dispatch_result", fill):
+                self.assertEqual(live.LiveStart.drive(world, supervisor), "stalled")
+            self.assertEqual([i["kind"] for i in supervisor.incidents()], ["durable_write_failed"])
+            self.assertEqual(len(world.audit("dispatch_result")), 1)
+            self.assertIsNone(world.journal().get("settled"))
+            world.spool.quota_bytes = quota
+            supervisor.recover()
+            self.check_settled(world, supervisor, "failed")
+        finally:
+            world.doCleanups()
+            world.tearDown()
+
     def test_optional_quota_cannot_block_dispatch_or_an_outcome_citation(self):
         world = live.LiveWorld()
         world.setUp()
@@ -285,7 +313,7 @@ class NamedHandoff(unittest.TestCase):
             world.doCleanups()
             world.tearDown()
 
-    def test_empty_stdout_and_empty_json_both_verify(self):
+    def test_empty_stdout_and_empty_json_are_refused(self):
         world = live.LiveWorld()
         world.setUp()
         try:
@@ -294,8 +322,9 @@ class NamedHandoff(unittest.TestCase):
             batch = ScratchBatch(job.scratch)
             refs = [batch.stage(b"", media) for media in (BINARY, JSON)]
             world.finish_backend(job, refs=refs)
-            result = self.check_settled(world, supervisor, "committed")
-            self.assertEqual(result["evidence"]["artifacts"], [*refs, world.journal()["collected"]["record"]])
+            result = self.check_settled(world, supervisor, "failed")  # One media type per digest.
+            self.assertEqual(result["response"]["refusal"]["reason"], "payload_invalid")
+            self.assertEqual(result["evidence"]["artifacts"], [world.journal()["collected"]["record"]])
         finally:
             world.doCleanups()
             world.tearDown()

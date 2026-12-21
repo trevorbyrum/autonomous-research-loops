@@ -33,7 +33,6 @@ _REMEDIATION = {"remediation_version": {"const": "provider-auth-remediation/1"},
 DISPATCH_COMMANDS["remediation_evidence"] = {"type": "object", "additionalProperties": False,
     "required": list(_REMEDIATION), "properties": _REMEDIATION}
 PINS = ("invocation_id", "topic_id", "config_bundle_hash", "job_handle")
-RAW = "application/octet-stream"
 RUNTIME_PINS = ("epoch", "manifest_ref", "credential_ref", "route", "backend", "evidence_generation")
 
 
@@ -161,26 +160,18 @@ class Dispatch:
         require(isinstance(doc, dict) and isinstance(doc.get("origin"), dict), "dispatch_origin_invalid")
         return req, inv, doc
 
-    def _artifacts(self, inv: dict, refs, required: str, *, scoped: bool = False) -> None:
+    def _artifacts(self, inv: dict, refs, required: str) -> None:
         require(isinstance(refs, list) and 0 < len(refs) <= 32, "dispatch_origin_invalid")
-        spool, topic = self._core._spool, inv["topic_id"]
         for ref in refs:
             boundary.require_schema(self._core._schemas, ref, "common.schema.json#/$defs/artifact_ref", "dispatch_origin_invalid")
-            digest = ref["content_hash"]
-            boundary.staged(spool, digest, ref["size_bytes"], topic_id=topic, media_type=None if scoped else ref["media_type"])
-            if scoped:
-                require({**ref, "media_type": spool.media_type(digest, topic_id=topic)} in refs, "payload_invalid")
+            boundary.staged(self._core._spool, ref["content_hash"], ref["size_bytes"], topic_id=inv["topic_id"], media_type=ref["media_type"])
         require(required in {r["content_hash"] for r in refs}, "dispatch_origin_invalid")
 
-    def _register(self, inv: dict, refs: list[dict], now: str, *, scoped: bool = False) -> None:
+    def _register(self, inv: dict, refs: list[dict], now: str) -> None:
         pending = {}
-        for ref in sorted(refs, key=lambda ref: ref["media_type"] == RAW):
-            digest = ref["content_hash"]
-            stored = self._core._one("artifacts", {"content_hash": digest})
-            primary = stored or pending.setdefault(digest, ref)
-            anchor = {**ref, "media_type": primary["media_type"], "size_bytes": primary["size_bytes"]}
-            require(ref == anchor or scoped and anchor["size_bytes"] == ref["size_bytes"] and anchor in refs,
-                    "payload_invalid" if scoped else "dispatch_origin_invalid")
+        for ref in refs:
+            stored = self._core._one("artifacts", {"content_hash": ref["content_hash"]}) or pending.setdefault(ref["content_hash"], ref)
+            require(all(stored[k] == ref[k] for k in ("size_bytes", "media_type")), "dispatch_origin_invalid")
         for ref in pending.values():
             self._core._store.insert("artifacts", {**ref, "topic_id": inv["topic_id"], "staged_by_invocation_id": inv["invocation_id"], "staged_at": now})
         for digest in dict.fromkeys(ref["content_hash"] for ref in refs):
@@ -306,15 +297,16 @@ class Dispatch:
             source = canonical.logical_hash(doc)
             def previous():
                 return next((r["detail"] for r in self._facts("dispatch_result") if r["invocation_id"] == inv["invocation_id"]), None)
-            def refuse(exc):
-                doc.update(artifacts=record, refusal={"status": "refused", "reason": getattr(exc, "reason", "payload_invalid"), "detail": str(exc)[:500]})
+            def refuse(exc, reason=None):
+                reason = reason or getattr(exc, "reason", "payload_invalid")
+                doc.update(artifacts=record, refusal={"status": "refused", "reason": reason, "detail": str(exc)[:500]})
             if previous() is None:
                 refs = doc.get("artifacts")
                 require(isinstance(refs, list), "dispatch_origin_invalid")
                 record = [r for r in refs if isinstance(r, dict) and r.get("content_hash") == req["evidence_ref"]][-1:]
                 self._artifacts(inv, record, req["evidence_ref"])
                 try:
-                    self._artifacts(inv, refs, req["evidence_ref"], scoped=True)
+                    self._artifacts(inv, refs, req["evidence_ref"])
                 except (Refusal, OSError, ValueError) as exc:
                     refuse(exc)
                 rejection = self._rejection(inv, doc)
@@ -325,15 +317,12 @@ class Dispatch:
                 original = intent["detail"]
                 require((req["run_id"], req["attempt"], doc["origin"]) == (original["run_id"], original["attempt"], original["origin"]), "dispatch_origin_invalid")
                 if prior := previous():
-                    stored = prior["evidence"]
-                    if "source" not in prior and stored.get("refusal", {}).get("detail") == "artifact media conflict":
-                        doc.update(artifacts=stored["artifacts"], refusal=stored["refusal"])
-                    require(prior.get("source") == source or stored == doc, "dispatch_result_conflict")
+                    require(prior.get("source") == source or prior["evidence"] == doc, "dispatch_result_conflict")
                     return {"status": "replayed", **prior["response"]}
                 try:
-                    self._register(current, doc["artifacts"], now, scoped=True)
+                    self._register(current, doc["artifacts"], now)
                 except Refusal as exc:
-                    refuse(exc)
+                    refuse(exc, "payload_invalid")
                     self._register(current, record, now)
                 known_end = self._current_result(current, original, now) and doc["confirmed_end"]
                 known_cost = known_end and actual is not None

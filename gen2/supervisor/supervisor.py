@@ -775,9 +775,9 @@ class Supervisor:
                 refs.append(found["ref"])
         return refs
 
-    def _handoff(self, topic: str, scratch: Path, refs: list[dict], *, dispatch: bool = False) -> dict | None:
+    def _handoff(self, topic: str, scratch: Path, refs: list[dict]) -> dict | None:
         try:
-            for ref in sorted(refs, key=lambda r: r["media_type"] == "application/octet-stream"):
+            for ref in refs:
                 digest, size, media = (ref[key] for key in ("content_hash", "size_bytes", "media_type"))
                 if len(refs) > 31 or set(ref) != {"content_hash", "size_bytes", "media_type"} or not DIGEST.fullmatch(digest) or type(size) is not int:
                     break
@@ -787,7 +787,7 @@ class Supervisor:
                 data = found["data"] or b""
                 if found["status"] == "refused" or (canonical.bytes_digest(data), len(data)) != (digest, size):
                     break
-                self.spool.stage(topic, data, media, dispatch=dispatch)
+                self.spool.stage(topic, data, media)
             else:
                 return None
         except (KeyError, OSError, TypeError, ValueError, SpoolConflict, SpoolFull):
@@ -1082,9 +1082,9 @@ class Supervisor:
             topic = grant["topic_id"]
             if collected.get("evidence", []) == refs:
                 for ref in refs:
-                    self._handoff(topic, job.scratch, [ref], dispatch=True)  # Router verifies all roles, even if scratch is gone.
+                    self._handoff(topic, job.scratch, [ref])  # Router verifies the bytes, even if scratch is gone.
             else:
-                if refusal := self._handoff(topic, job.scratch, refs, dispatch=True):
+                if refusal := self._handoff(topic, job.scratch, refs):
                     journal["refused"] = refusal
                 else:
                     collected["evidence"] = refs
